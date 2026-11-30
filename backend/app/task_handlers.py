@@ -8,6 +8,7 @@ match_user     présélection {user_id} (exclusions dures + similarité), puis a
 assess_user    évaluation Gemini {user_id, job_ids?, similarity?}
 classify_jobs  classement sur la liste fermée des offres en attente (CLASSIFY_MAX_PER_RUN), relancée tant
                qu'il en reste ; sur quota Gemini, reprise 30 min plus tard
+import_yc      entreprises YC récentes qui recrutent (yc.py), une fois par semaine (mise en file par daily)
 daily          enchaînement complet (comme `python -m app.jobs daily`)
 fetch_apply_form  formulaire de candidature d'une offre {job_id, force?, application_id?} (apply_forms.py, GET
                publics), puis prepare_application si application_id est donné
@@ -17,6 +18,7 @@ render_application_files  PDF du CV et de la lettre {application_id} (pdf.py, We
 """
 
 import logging
+from contextvars import ContextVar
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -26,6 +28,13 @@ from .llm import get_llm
 from .models import Company, User
 
 log = logging.getLogger("mire.tasks")
+
+# Modèle imposé pendant un passage (jobs.drain : client déjà construit par daily, ou modèle de test)
+LLM_OVERRIDE: ContextVar = ContextVar("llm_override", default=None)
+
+
+def _llm():
+    return LLM_OVERRIDE.get() or get_llm()
 
 
 @tasks.handler("collect")
@@ -72,14 +81,16 @@ def match_user(db: Session, payload: dict) -> None:
         assessments.wake()
         return
     if candidates["job_ids"]:
+        # no_delay : passage quotidien, où l'ordre de mise en file sert déjà les Pro d'abord
         scope = assessments.scope_of(db, user)
+        free_later = scope.priority > 0 and not payload.get("no_delay")
         tasks.enqueue(db, "assess_user", {"user_id": user.id, **candidates},
-                      delay=matching.FREE_DELAY if scope.priority > 0 else None)
+                      delay=matching.FREE_DELAY if free_later else None)
 
 
 @tasks.handler("assess_user")
 def assess_user(db: Session, payload: dict) -> None:
-    llm = get_llm()
+    llm = _llm()
     user = db.get(User, int(payload["user_id"]))
     if llm is None or user is None:
         return
@@ -98,7 +109,7 @@ def classify_jobs(db: Session, payload: dict) -> None:
     from . import classify
     from .jobs import CLASSIFY_RETRY_DELAY
 
-    stats = classify.classify_pending_jobs(db, get_llm())
+    stats = classify.classify_pending_jobs(db, _llm())
     if stats["remaining"]:
         tasks.enqueue(db, "classify_jobs", dedup_key="classify_jobs",
                       delay=CLASSIFY_RETRY_DELAY if stats["stopped"] else None)
@@ -150,6 +161,15 @@ def render_application_files(db: Session, payload: dict) -> None:
         return
     pdf.store_files(db, app, app.draft)
     db.commit()
+
+
+@tasks.handler("import_yc")
+def import_yc(db: Session, payload: dict) -> None:
+    """Entreprises YC récentes qui recrutent (yc.py) ; Mire détecte ensuite leur ATS à la collecte."""
+    from . import yc
+
+    stats = yc.import_recent(db)
+    log.info("Import YC : %s", stats, extra={"step": "import_yc", **stats})
 
 
 @tasks.handler("daily")

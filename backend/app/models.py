@@ -152,6 +152,7 @@ class Company(TimestampMixin, Base):
     website: Mapped[str | None] = mapped_column(String(1000))
     sector: Mapped[str | None] = mapped_column(String(200))
     city: Mapped[str | None] = mapped_column(String(200))
+    country: Mapped[str | None] = mapped_column(String(2), index=True)  # ISO 3166-1 alpha-2 (FR, GB, US…)
     funding_stage: Mapped[str | None] = mapped_column(String(200))
     funding_amount_meur: Mapped[Decimal | None] = mapped_column(Numeric(10, 1))
     funding_announced_on: Mapped[date | None] = mapped_column(Date)

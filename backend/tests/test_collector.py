@@ -127,6 +127,31 @@ def test_collect_all_records_a_run(db, catalog, monkeypatch):
     assert db.scalar(select(SearchRun)).summary.startswith("Collecte : 2 entreprises, 1 offres ajoutées")
 
 
+def test_collect_all_reads_boards_in_parallel_once(db, monkeypatch):
+    """Lecture réseau en parallèle (fils), écritures en base séquentielles ; chaque tableau lu une seule fois."""
+    import threading
+
+    monkeypatch.setattr(collector, "COLLECT_CHUNK", 3)  # plusieurs paquets
+    names = [f"Boite{i}" for i in range(7)]
+    db.add_all([Company(name=n, slug=n.lower(), ats="ashby", ats_slug=n.lower()) for n in names[:6]])
+    db.add(Company(name="Boite6", slug="boite6", website="https://boite6.com"))  # ATS à détecter
+    db.commit()
+    threads = set()
+    fake = boards({**{("ashby", n.lower()): [posting(f"{n}-1", "Backend Engineer", desc=f"{n} backend")]
+                      for n in names}})
+
+    def fetch(kind, slug):
+        threads.add(threading.current_thread().name)
+        return fake(kind, slug)
+
+    run = collector.collect_all(db, fetch=fetch, detect=lambda c, f: ("ashby", "boite6") if c.name == "Boite6"
+                                else None, concurrency=4)
+    assert run.status == "termine" and run.jobs_added == 7 and run.companies_checked == 7
+    assert sorted(fake.calls) == sorted(set(fake.calls))  # aucun tableau relu en séquentiel
+    assert any(t.startswith("mire-collect") for t in threads)
+    assert db.scalar(select(Company).where(Company.name == "Boite6")).ats_slug == "boite6"
+
+
 def test_next_run_at_is_tomorrow_after_the_hour():
     now = datetime(2026, 11, 19, 12, 0, tzinfo=UTC)
     nxt = collector.next_run_at(now, "06:30")

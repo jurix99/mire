@@ -59,12 +59,31 @@ DB = Annotated[Session, Depends(get_db)]
 # --- Contexte -----------------------------------------------------------------------------
 
 
+# Pays d'Europe hors France (zone « europe » de la découverte) ; « monde » = le reste, pays inconnu compris
+EUROPE = ("GB", "DE", "NL", "BE", "LU", "CH", "AT", "ES", "PT", "IT", "IE", "SE", "NO", "DK", "FI", "IS", "EE",
+          "LV", "LT", "PL", "CZ", "SK", "HU", "RO", "BG", "GR", "HR", "SI", "RS", "UA", "MT", "CY")
+
+
+def zone_filter(zone: str):
+    if zone == "france":
+        return Company.country == "FR"
+    if zone == "europe":
+        return Company.country.in_(EUROPE)
+    return Company.country.is_(None) | Company.country.not_in(("FR", *EUROPE))
+
+
 @router.get("/context")
-def context(db: DB) -> dict:
-    """Tout ce qu'il faut pour un passage : sources actives, entreprises, offres connues, profils (anonymisés)."""
+def context(db: DB, zone: Literal["france", "europe", "monde"] | None = None, offres: bool = True) -> dict:
+    """Tout ce qu'il faut pour un passage : sources actives, entreprises, offres connues, profils (anonymisés).
+
+    zone : seulement les entreprises de cette zone (découverte par zone) ; offres=false : sans la liste des
+    offres connues (inutile à la découverte, et volumineuse quand le référentiel grandit)."""
     sources = db.scalars(select(Source).where(Source.active.is_(True)).order_by(Source.kind, Source.name)).all()
-    companies = db.scalars(select(Company).order_by(Company.name)).all()
-    jobs = db.scalars(select(Job).options(selectinload(Job.company))).all()
+    query = select(Company).order_by(Company.name)
+    if zone:
+        query = query.where(zone_filter(zone))
+    companies = db.scalars(query).all()
+    jobs = db.scalars(select(Job).options(selectinload(Job.company))).all() if offres else []
     profiles = []
     for user in db.scalars(select(User)).all():
         data = profile_data(get_profile(db, user))
@@ -77,7 +96,7 @@ def context(db: DB) -> dict:
         "sources": [{"id": s.id, "nom": s.name, "type": s.kind, "requete": s.query, "lecture_auto": s.auto_readable,
                      "notes": s.notes, "offres_trouvees": s.jobs_found} for s in sources],
         "entreprises": [{
-            "id": c.id, "nom": c.name, "site": c.website, "ats": c.ats, "ats_slug": c.ats_slug,
+            "id": c.id, "nom": c.name, "site": c.website, "pays": c.country, "ats": c.ats, "ats_slug": c.ats_slug,
             "carrieres": c.careers_url, "stade": c.funding_stage, "levee_date": c.funding_announced_on,
             "verifiee_le": c.last_checked_at, "sans_offre_pertinente_le": c.no_relevant_jobs_at,
             # ATS lu chaque jour par Mire (collecte) : rien à faire pour ses offres
@@ -100,6 +119,10 @@ class RunIn(BaseModel):
     # offres : passage qui lit les pages carrières que Mire ne sait pas lire seul (Welcome to the Jungle, Notion…)
     # recherche : passage qui part des offres correspondant aux profils pour trouver des entreprises inconnues
     kind: Literal["decouverte", "planifie", "manuel", "approfondi", "offres", "recherche"] = "decouverte"
+    # Découverte par tranches : zone et période couvertes (mémoire des tranches faites, voir GET coverage)
+    zone: Literal["france", "europe", "monde"] | None = None
+    period_start: date | None = None
+    period_end: date | None = None
 
 
 class RunFinishIn(BaseModel):
@@ -128,11 +151,27 @@ def _add_to_run(run: SearchRun | None, key: str, value) -> None:
 
 @router.post("/runs", status_code=201)
 def start_run(body: RunIn, db: DB) -> dict:
-    run = SearchRun(kind=body.kind, status="en_cours", details={}, jobs_seen=0, jobs_added=0, jobs_duplicates=0,
-                    jobs_closed=0, companies_checked=0, sources_added=0)
+    details = {k: (v.isoformat() if isinstance(v, date) else v)
+               for k, v in body.model_dump(include={"zone", "period_start", "period_end"}).items() if v is not None}
+    run = SearchRun(kind=body.kind, status="en_cours", details=details, jobs_seen=0, jobs_added=0,
+                    jobs_duplicates=0, jobs_closed=0, companies_checked=0, sources_added=0)
     db.add(run)
     db.commit()
     return {"run_id": run.id}
+
+
+@router.get("/coverage")
+def coverage(db: DB) -> list[dict]:
+    """Tranches de découverte (zone, période) déjà parcourues jusqu'au bout : le lanceur ne les refait pas."""
+    runs = db.scalars(select(SearchRun).where(SearchRun.kind.in_(("decouverte", "approfondi")),
+                                              SearchRun.status == "termine")).all()
+    out = []
+    for run in runs:
+        d = run.details or {}
+        if d.get("zone") and d.get("period_start") and d.get("period_end"):
+            out.append({"zone": d["zone"], "period_start": d["period_start"], "period_end": d["period_end"],
+                        "run_id": run.id, "companies": run.companies_checked})
+    return out
 
 
 @router.post("/runs/{run_id}/finish")
@@ -188,6 +227,7 @@ class AgentCompanyIn(BaseModel):
     website: HttpUrl
     sector: ShortText
     city: ShortText
+    country: Annotated[str | None, Field(default=None, pattern="^[A-Z]{2}$")] = None  # ISO 3166-1 alpha-2
     funding_stage: ShortText
     funding_amount_meur: Annotated[float | None, Field(default=None, ge=0)] = None
     funding_announced_on: date | None = None
@@ -203,24 +243,47 @@ class CompanyCheckedIn(BaseModel):
     no_relevant_jobs: bool = False  # vérifiée sans offre pertinente : ne pas la revérifier au prochain passage
 
 
+class CompanyIndex:
+    """Entreprises connues par nom normalisé et par site, chargées UNE fois par requête (un lot de 100 ne relit
+    pas tout le référentiel 100 fois). Partagé avec l'import YC (yc.py)."""
+
+    def __init__(self, db: Session):
+        from .dedup import title_key
+
+        self.title_key = title_key
+        self.by_name: dict[str, Company] = {}
+        self.by_site: dict[str, Company] = {}
+        for c in db.scalars(select(Company)).all():
+            self.add(c)
+
+    @staticmethod
+    def site_key(website: str | None) -> str | None:
+        return normalize_url(str(website).rstrip("/") + "/x") if website else None
+
+    def add(self, company: Company) -> None:
+        self.by_name.setdefault(self.title_key(company.name), company)
+        if key := self.site_key(company.website):
+            self.by_site.setdefault(key, company)
+
+    def find(self, name: str, website: str | None) -> Company | None:
+        found = self.by_name.get(self.title_key(name))
+        if found is None and (key := self.site_key(website)):
+            found = self.by_site.get(key)
+        return found
+
+
 def _find_company(db: Session, name: str, website: str | None) -> Company | None:
-    from .dedup import title_key
-
-    key = title_key(name)
-    for c in db.scalars(select(Company)).all():
-        if title_key(c.name) == key:
-            return c
-        if website and c.website and normalize_url(c.website + "/x") == normalize_url(website + "/x"):
-            return c
-    return None
+    return CompanyIndex(db).find(name, website)
 
 
-def _upsert(db: Session, body: AgentCompanyIn) -> dict:
-    existing = _find_company(db, body.name, body.website)
+def _upsert(db: Session, body: AgentCompanyIn, index: CompanyIndex | None = None) -> dict:
+    index = index or CompanyIndex(db)
+    existing = index.find(body.name, str(body.website) if body.website else None)
     if existing is None:
         company = Company(**body.model_dump(), slug=services.slugify(db, body.name))
         db.add(company)
         db.flush()
+        index.add(company)
         return {"id": company.id, "name": body.name, "created": True, "completed": []}
     completed = []
     for field, value in body.model_dump(exclude={"name"}).items():
@@ -247,7 +310,8 @@ class BulkCompaniesIn(BaseModel):
 def upsert_companies(body: BulkCompaniesIn, db: DB) -> dict:
     """Jusqu'à 100 entreprises en un appel (même règle : création, ou complément des champs vides)."""
     run = _run(db, body.run_id)
-    results = [_upsert(db, c) for c in body.companies]
+    index = CompanyIndex(db)
+    results = [_upsert(db, c, index) for c in body.companies]
     if run is not None:
         run.companies_checked += len(results)
     db.commit()

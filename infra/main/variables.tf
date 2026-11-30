@@ -110,6 +110,39 @@ variable "api_min_replicas" {
   }
 }
 
+variable "api_max_replicas" {
+  description = "Répliques maximales de l'API (8 connexions PostgreSQL chacune : voir locals de containerapps.tf)"
+  type        = number
+  default     = 2
+  validation {
+    condition     = var.api_max_replicas >= 1 && var.api_max_replicas <= 10
+    error_message = "api_max_replicas : entre 1 et 10"
+  }
+}
+
+variable "worker_max_executions" {
+  description = <<-EOT
+    Exécutions parallèles maximales du worker (KEDA), soit autant d'utilisateurs évalués en même temps.
+    3 connexions PostgreSQL chacune : au-delà de 5 avec le serveur B1ms (50 connexions), passer d'abord à B2s.
+  EOT
+  type        = number
+  default     = 5
+  validation {
+    condition     = var.worker_max_executions >= 1 && var.worker_max_executions <= 30
+    error_message = "worker_max_executions : entre 1 et 30"
+  }
+}
+
+variable "collect_concurrency" {
+  description = "Lectures d'ATS simultanées pendant la collecte quotidienne (réseau seulement, sans connexion en base)"
+  type        = number
+  default     = 8
+  validation {
+    condition     = var.collect_concurrency >= 1 && var.collect_concurrency <= 32
+    error_message = "collect_concurrency : entre 1 et 32"
+  }
+}
+
 variable "trial_days" {
   description = "Essai Pro offert à la création du compte, sans carte bancaire, en jours (0 = pas d'essai)"
   type        = number
@@ -249,15 +282,17 @@ variable "agent_total_budget_usd" {
 variable "agent_schedules" {
   description = <<-EOT
     Jobs planifiés de l'agent : type de passage (decouverte | offres | recherche | rattrapage) -> cron, en UTC.
-    Défaut (heure de Paris en hiver) : découverte par les levées le lundi 07:43, recherche partant des offres le
-    mercredi 06:00, offres hors ATS le jeudi 06:00.
-    Coût maximal par semaine : nombre de passages x agent_max_budget_usd.
+    Défaut (heure de Paris en hiver) : découverte par les levées le lundi 07:43 (France, Europe, monde),
+    recherche partant des offres le mercredi 06:00, offres hors ATS le jeudi 06:00, rattrapage des 24 derniers
+    mois le samedi 05:00 (tranches zone x mois pas encore parcourues, jusqu'à agent_total_budget_usd).
+    Coût maximal par semaine : agent_total_budget_usd par job planifié.
   EOT
   type        = map(string)
   default = {
     decouverte = "43 6 * * 1"
     recherche  = "0 5 * * 3"
     offres     = "0 5 * * 4"
+    rattrapage = "0 4 * * 6"
   }
   validation {
     condition     = alltrue([for k in keys(var.agent_schedules) : contains(["decouverte", "offres", "recherche", "rattrapage"], k)])

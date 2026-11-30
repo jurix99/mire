@@ -33,6 +33,70 @@ from .services import find_duplicate
 log = logging.getLogger("mire.collector")
 
 PROBE_EVERY = timedelta(days=7)
+# Lecture des ATS en parallèle (réseau seulement ; les écritures en base restent séquentielles), par paquets de
+# COLLECT_CHUNK entreprises : la mémoire reste bornée (une liste d'offres porte les descriptions complètes)
+COLLECT_CONCURRENCY = int(os.environ.get("COLLECT_CONCURRENCY", "8"))
+COLLECT_CHUNK = 64
+
+
+def needs_detection(company: Company, now: datetime) -> bool:
+    """ATS à détecter : inconnu ou sans identifiant, pas un ATS illisible connu, pas déjà tenté cette semaine."""
+    if company.ats in ats.SUPPORTED and company.ats_slug:
+        return False
+    if company.ats and company.ats not in ats.SUPPORTED:
+        return False
+    probed = company.ats_probed_at
+    if probed is not None and probed.tzinfo is None:
+        probed = probed.replace(tzinfo=UTC)
+    return probed is None or now - probed >= PROBE_EVERY
+
+
+def prefetch(companies: list[Company], fetch, detect, workers: int, now: datetime):
+    """Détection et lecture des ATS d'un paquet d'entreprises, en parallèle, SANS accès à la base.
+
+    Retourne (fetch, detect) qui servent ces résultats, puis retombent sur les vrais en cas d'absence."""
+    from types import SimpleNamespace
+
+    boards: dict[tuple[str, str], object] = {}
+    detections: dict[int, tuple[str, str] | None] = {}
+    # Copie des champs lus par les fils : ils ne touchent jamais aux objets de la session (chargement paresseux)
+    fields = ("id", "name", "website", "careers_url", "ats", "ats_slug", "ats_probed_at")
+    snapshots = [SimpleNamespace(**{f: getattr(c, f) for f in fields}) for c in companies]
+
+    def work(company) -> None:
+        try:
+            target = (company.ats, company.ats_slug) if company.ats in ats.SUPPORTED and company.ats_slug else None
+            if target is None and needs_detection(company, now):
+                detections[company.id] = target = detect(company, fetch)
+            if target is not None and target not in boards:
+                try:
+                    boards[target] = fetch(*target)
+                except ats.ATSError as exc:
+                    boards[target] = exc
+        except Exception as exc:  # noqa: BLE001  (refait en séquentiel, où l'erreur est consignée)
+            log.info("Lecture anticipée %s : %s", company.name, exc)
+
+    if workers <= 1:
+        for snapshot in snapshots:
+            work(snapshot)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mire-collect") as pool:
+            list(pool.map(work, snapshots))
+
+    def cached_fetch(ats_name: str, slug: str):
+        value = boards.get((ats_name, slug))
+        if value is None:
+            return fetch(ats_name, slug)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def cached_detect(company: Company, _fetch=None):
+        return detections[company.id] if company.id in detections else detect(company, cached_fetch)
+
+    return cached_fetch, cached_detect
 
 
 def posting_to_job(company: Company, p: ats.Posting, now: datetime) -> Job:
@@ -51,13 +115,10 @@ def collect_company(db: Session, company: Company, fetch=ats.fetch_postings, det
     stats = {"company_id": company.id, "detected": None, "added": [], "closed": 0, "verified": 0,
              "duplicates": 0, "error": None}
     if company.ats not in ats.SUPPORTED or not company.ats_slug:
-        probed = company.ats_probed_at
-        if probed is not None and probed.tzinfo is None:
-            probed = probed.replace(tzinfo=UTC)
         if company.ats and company.ats not in ats.SUPPORTED:
             stats["error"] = f"ATS {company.ats} : lecture automatique impossible"
             return stats
-        if probed is not None and now - probed < PROBE_EVERY:
+        if not needs_detection(company, now):
             stats["error"] = "ATS inconnu (détection déjà tentée cette semaine)"
             return stats
         company.ats_probed_at = now
@@ -93,8 +154,13 @@ def mark_interrupted(db: Session, older_than: timedelta = timedelta()) -> None:
             run.summary = (run.summary or "") + "Collecte interrompue (redémarrage de Mire)."
 
 
-def collect_all(db: Session, fetch=ats.fetch_postings, detect=ats.detect_ats) -> SearchRun:
-    """Collecte pour tout le référentiel ; enregistre et retourne le passage."""
+def collect_all(db: Session, fetch=ats.fetch_postings, detect=ats.detect_ats,
+                concurrency: int | None = None) -> SearchRun:
+    """Collecte pour tout le référentiel ; enregistre et retourne le passage.
+
+    Par paquets : lecture réseau des ATS en parallèle (prefetch), puis écritures en base une entreprise après
+    l'autre (une session SQLAlchemy ne se partage pas entre fils)."""
+    workers = COLLECT_CONCURRENCY if concurrency is None else concurrency
     mark_interrupted(db, older_than=timedelta(hours=2))  # job ou worker arrêté en cours de collecte
     run = SearchRun(kind="collecte", status="en_cours", details={}, jobs_seen=0, jobs_added=0, jobs_duplicates=0,
                     jobs_closed=0, companies_checked=0, sources_added=0)
@@ -104,9 +170,14 @@ def collect_all(db: Session, fetch=ats.fetch_postings, detect=ats.detect_ats) ->
     errors: list[str] = []
     detected: list[str] = []
     try:
-        for company in db.scalars(select(Company).order_by(Company.name)).all():
+        companies = db.scalars(select(Company).order_by(Company.name)).all()
+        chunk_fetch = chunk_detect = None
+        for i, company in enumerate(companies):
+            if i % COLLECT_CHUNK == 0:
+                chunk_fetch, chunk_detect = prefetch(companies[i:i + COLLECT_CHUNK], fetch, detect, workers,
+                                                     datetime.now(UTC))
             try:
-                s = collect_company(db, company, fetch, detect)
+                s = collect_company(db, company, chunk_fetch, chunk_detect)
                 db.commit()
             except Exception as exc:  # une entreprise en échec ne bloque pas les autres
                 db.rollback()
