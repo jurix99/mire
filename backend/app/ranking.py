@@ -8,6 +8,11 @@ pertinence (0-100) = adéquation + goût + fraîcheur
   quand l'offre est évaluée ;
 - goût : J'aime / Pas intéressé sur les offres et les entreprises (feedback.py) ; effet immédiat, réversible ;
 - fraîcheur : petit bonus aux offres récentes.
+Plafond de compétences : la pertinence ne dépasse jamais ce que permet l'adéquation des compétences (note
+« compétences » de Gemini, à défaut couverture des compétences exigées) ; une exigence manquante citée dans
+l'intitulé, ou un métier hors de ceux visés, plafonne aussi. Goût et fraîcheur reclassent SOUS ce plafond : une
+entreprise qui plaît ne fait pas remonter un poste qu'on ne peut pas tenir. Pas de plafond sur une offre aimée ou
+dont l'utilisateur a corrigé la note.
 Mémoire par entreprise : un refus, un entretien ou une candidature sur une autre offre de la même entreprise est
 rappelé en tête des réserves (company_history), sans changer la note.
 Règle : une information absente (de l'offre ou du profil) ne pénalise pas, le critère n'est simplement pas compté.
@@ -30,7 +35,7 @@ from sqlalchemy.orm import Session
 
 from . import taxonomy as tx
 from .assessments import LANGUAGE_SKILLS, TECH_HINT, hard_exclusion, profile_skill_ids
-from .classify import FAMILY_RULES, SECTOR_RULES, norm
+from .classify import FAMILY_RULES, SECTOR_RULES, SKILL_RULES, norm, phrases
 from .models import (
     Application,
     Company,
@@ -56,6 +61,10 @@ TASTE_SEMANTIC_MAX = 10.0  # idem, proximité des offres aimées / écartées
 SEMANTIC_PATIENCE = 3  # la proximité sémantique ne pèse pleinement qu'avec plusieurs retours : n / (n + 3)
 COMPANY_LIKE_BOOST = 10.0
 SMOOTHING = 1.5  # un seul retour ne suffit pas à trancher
+# Plafond = SKILL_FLOOR + SKILL_SPAN x adéquation des compétences (0-1) : 1 -> 99, 0,7 -> 79, 0,4 -> 60, 0,2 -> 47
+SKILL_FLOOR, SKILL_SPAN = 34.0, 65.0
+TITLE_GAP_CEILING = 60.0  # une compétence manquante figure dans l'intitulé (« Yocto Specialist »)
+OFF_TARGET_CEILING = 65.0  # métier hors de ceux visés (ni visé ni voisin)
 # Critères assez parlants pour être cités (« Proche de vos J'aime : … ») ; niveau, mode et stade comptent sans
 EXPLAINED = ("family:", "skill:", "sector:", "company:")
 
@@ -70,6 +79,7 @@ ADJACENT = {
     "platform_devops_sre": {"backend", "data"},
     "data": {"ml_ia", "backend", "platform_devops_sre"},
     "ml_ia": {"data"},
+    "embarque_robotique": {"ml_ia", "backend"},
     "sales": {"partenariats", "customer_success_account_management"},
     "partenariats": {"sales"},
     "customer_success_account_management": {"sales"},
@@ -502,6 +512,38 @@ class Ranker:
                 return None
         return float(job.score) / 10 if job.score is not None else None  # ancienne note partagée
 
+    def _ceiling(self, job: Job, signals) -> tuple[float, str | None]:
+        """Plafond de pertinence fixé par les compétences et le métier (99 = aucun), avec la réserve à afficher."""
+        a = self.assessments.get(job.id)
+        gemini = a is not None and a.model not in ("regles", "manuel") and a.score is not None
+        skill_fit = None
+        if gemini:
+            weight = self.data.scoring.weights.get("competences")
+            points = (a.criteria or {}).get("competences")
+            if weight and isinstance(points, int | float):
+                skill_fit = min(1.0, float(points) / weight)
+        if skill_fit is None:  # sans note Gemini : couverture des compétences exigées (liste fermée)
+            skill_fit = next((value for name, value, *_ in signals if name == "skills"), None)
+
+        title = norm(job.title)
+        rule_missing = [s for s in self.job_skills.get(job.id, []) if s not in self.skills] if self.skills else []
+        missing = list(a.skills_missing or []) if gemini else [tx.SKILL_LABEL.get(s, s) for s in rule_missing]
+        in_title = [m for m in missing if len(m) > 1 and (rx := phrases([m])) is not None and rx.search(title)]
+        in_title += [tx.SKILL_LABEL.get(s, s) for s, rx in SKILL_RULES
+                     if s in rule_missing and rx is not None and rx.search(title)]
+
+        ceiling, why = 99.0, None
+        if skill_fit is not None:
+            ceiling = SKILL_FLOOR + SKILL_SPAN * skill_fit
+            if ceiling < 75 and missing:
+                why = f"Exigence non couverte : {_join(missing, 2)}"
+        if in_title and TITLE_GAP_CEILING < ceiling:
+            ceiling, why = TITLE_GAP_CEILING, f"Exigence clé non couverte : {_join(in_title, 2)}"
+        family = next((value for name, value, *_ in signals if name == "family"), None)
+        if family is not None and family <= 0.05:  # « Hors de vos métiers visés » : réserve déjà affichée
+            ceiling = min(ceiling, OFF_TARGET_CEILING)
+        return ceiling, why
+
     def match(self, job: Job) -> Match:
         signals = self._signals(job)
         total = sum(WEIGHTS[name] for name, *_ in signals)
@@ -532,10 +574,18 @@ class Ranker:
         ordered = sorted(signals, key=lambda s: -WEIGHTS[s[0]])
         reasons += [text for _, value, text, _ in ordered if text and value >= 0.5]
         warnings += [text for _, value, _, text in ordered if text and value <= 0.5]
+
+        # Plafond de compétences : sauf offre aimée ou note corrigée par l'utilisateur (son jugement l'emporte)
+        a = self.assessments.get(job.id)
+        ceiling, gap = (99.0, None) if liked or (a is not None and a.manual_score is not None) \
+            else self._ceiling(job, signals)
+        if gap:  # remplace « À acquérir », après « Candidature spontanée »
+            warnings = [w for w in warnings if not w.startswith("À acquérir")]
+            warnings.insert(1 if warnings and warnings[0].startswith("Candidature spontanée") else 0, gap)
         if history := self.company_history(job):
             warnings.insert(0, history)
 
-        score = max(0.0, min(99.0, fit * 100 + points + fresh))  # jamais « parfait »
+        score = max(0.0, min(99.0, ceiling, fit * 100 + points + fresh))  # jamais « parfait »
         return Match(score, reasons[:3], warnings[:2], self._hidden(job, liked))
 
     def order(self, jobs: list[Job]) -> list[Job]:

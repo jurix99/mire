@@ -156,7 +156,7 @@ def test_internship_excluded_from_statistics(db, ref):
 
 
 def test_taxonomy_sizes():
-    assert len(tx.ROLE_FAMILIES) <= 20 and len(tx.DOMAINS) == 6
+    assert len(tx.ROLE_FAMILIES) <= 21 and len(tx.DOMAINS) == 6
     assert 100 <= len(tx.SKILLS) <= 120
     assert len({s[0] for s in tx.SKILLS}) == len(tx.SKILLS)
 
