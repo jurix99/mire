@@ -28,6 +28,7 @@ des offres en dévoilerait d'autres.
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import UTC, date, datetime
 
 from sqlalchemy import select
@@ -178,8 +179,26 @@ def target_sectors(data: ProfileData) -> set[str]:
     return found
 
 
+@lru_cache(maxsize=50_000)
+def short_norm(text: str | None) -> str:
+    """norm() mémorisé, pour les textes courts et très répétés (intitulés, lieux) : une liste de 18 000 offres
+    les normalise plusieurs fois chacune, à chaque affichage."""
+    return norm(text)
+
+
+@lru_cache(maxsize=4096)
+def _phrase(item: str) -> re.Pattern | None:
+    return phrases([item])
+
+
 def company_sector(company: Company) -> str | None:
-    n = norm(f"{company.sector or ''} {company.description or ''}")
+    return _sector_of(company.sector or "", company.description or "")
+
+
+@lru_cache(maxsize=8192)
+def _sector_of(sector: str, description: str) -> str | None:
+    """Secteur déduit du texte de l'entreprise : calculé une fois par texte (et non une fois par offre)."""
+    n = norm(f"{sector} {description}")
     return next((sid for sid, rx in SECTOR_RULES if rx is not None and rx.search(n)), None)
 
 
@@ -444,7 +463,7 @@ class Ranker:
         return out
 
     def _location(self, job: Job) -> tuple[str, float, str | None, str | None] | None:
-        mode, text = job.work_mode, norm(job.location)
+        mode, text = job.work_mode, short_norm(job.location)
         mode_ok = not self.modes or not mode or mode in self.modes
         if mode == "remote" and mode_ok:
             return ("location", 1.0, "Télétravail", None)
@@ -525,10 +544,10 @@ class Ranker:
         if skill_fit is None:  # sans note Gemini : couverture des compétences exigées (liste fermée)
             skill_fit = next((value for name, value, *_ in signals if name == "skills"), None)
 
-        title = norm(job.title)
+        title = short_norm(job.title)
         rule_missing = [s for s in self.job_skills.get(job.id, []) if s not in self.skills] if self.skills else []
         missing = list(a.skills_missing or []) if gemini else [tx.SKILL_LABEL.get(s, s) for s in rule_missing]
-        in_title = [m for m in missing if len(m) > 1 and (rx := phrases([m])) is not None and rx.search(title)]
+        in_title = [m for m in missing if len(m) > 1 and (rx := _phrase(m)) is not None and rx.search(title)]
         in_title += [tx.SKILL_LABEL.get(s, s) for s, rx in SKILL_RULES
                      if s in rule_missing and rx is not None and rx.search(title)]
 
@@ -568,7 +587,7 @@ class Ranker:
             reasons.append(f"Proche de vos J'aime : {_join(plus, 2)}")
         if points < -3 and minus:
             warnings.append(f"Ressemble à ce que vous écartez : {_join(minus, 2)}")
-        if SPONTANEOUS.search(norm(job.title)):
+        if SPONTANEOUS.search(short_norm(job.title)):
             points -= SPONTANEOUS_PENALTY
             warnings.insert(0, "Candidature spontanée, pas un poste ouvert")
         ordered = sorted(signals, key=lambda s: -WEIGHTS[s[0]])

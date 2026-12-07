@@ -239,3 +239,53 @@ def test_dev_bypass_refused_with_https():
     check_production_settings("https://mire.example", False)
     check_production_settings("http://localhost:8080", True)
 
+
+
+def test_stale_task_with_queued_twin_is_dropped_not_requeued(db, handlers):
+    """Une tâche bloquée dont la même clé est déjà en attente : abandonnée (la jumelle fera le travail), sans
+    violer l'unicité des clés en attente ni bloquer la remise en file des autres."""
+    tasks.handler("ok")(lambda _db, _p: None)
+    stuck = tasks.enqueue(db, "ok", dedup_key="embed_jobs")
+    other = tasks.enqueue(db, "ok")
+    for t in db.scalars(select(Task)):
+        t.status, t.locked_at = "running", datetime.now(UTC) - timedelta(minutes=31)
+    db.commit()
+    twin = tasks.enqueue(db, "ok", dedup_key="embed_jobs")
+    assert twin is not None
+    assert tasks.requeue_stale(db) == 1
+    db.expire_all()
+    assert (db.get(Task, stuck.id).status, db.get(Task, other.id).status, db.get(Task, twin.id).status) == (
+        "failed", "queued", "queued")
+
+
+def test_two_stale_tasks_with_same_key_requeue_only_one(db, handlers):
+    tasks.handler("ok")(lambda _db, _p: None)
+    first = tasks.enqueue(db, "ok", dedup_key="embed_jobs")
+    tasks.claim(db)
+    second = tasks.enqueue(db, "ok", dedup_key="embed_jobs")
+    tasks.claim(db)
+    for t in db.scalars(select(Task)):
+        t.status, t.locked_at = "running", datetime.now(UTC) - timedelta(minutes=31)
+    db.commit()
+    assert tasks.requeue_stale(db) == 1
+    db.expire_all()
+    assert (db.get(Task, first.id).status, db.get(Task, second.id).status) == ("queued", "failed")
+
+
+def test_classify_task_syncs_taxonomy_first(db, monkeypatch):
+    """Famille ajoutée au code depuis le dernier passage quotidien : présente dans role_families avant le
+    classement (sinon clé étrangère violée et lot en échec)."""
+    from app import classify, task_handlers  # noqa: F401  (enregistre les handlers)
+    from app.models import RoleFamily
+
+    db.query(RoleFamily).filter(RoleFamily.id == "embarque_robotique").delete()
+    db.commit()
+    seen = []
+
+    def classify_pending(session, llm):
+        seen.append(session.get(RoleFamily, "embarque_robotique") is not None)
+        return {"classified": 0, "remaining": 0, "stopped": False}
+
+    monkeypatch.setattr(classify, "classify_pending_jobs", classify_pending)
+    tasks.HANDLERS["classify_jobs"](db, {})
+    assert seen == [True]

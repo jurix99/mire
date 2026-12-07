@@ -233,7 +233,7 @@ class AgentCompanyIn(BaseModel):
     funding_announced_on: date | None = None
     investors: Text
     description: Text
-    ats: Annotated[str | None, Field(default=None, pattern="^(ashby|lever|greenhouse|teamtailor|recruitee|yc|autre)$")] = None
+    ats: Annotated[str | None, Field(default=None, pattern="^(ashby|lever|greenhouse|teamtailor|recruitee|yc|personio|workable|gem|autre)$")] = None
     ats_slug: Annotated[str | None, Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")] = None
     careers_url: HttpUrl
     headcount: Annotated[str | None, Field(default=None, max_length=40)] = None
@@ -248,9 +248,9 @@ class CompanyIndex:
     pas tout le référentiel 100 fois). Partagé avec l'import YC (yc.py)."""
 
     def __init__(self, db: Session):
-        from .dedup import title_key
+        from .dedup import company_key
 
-        self.title_key = title_key
+        self.title_key = company_key  # « Payhawk Ltd. » = « Payhawk »
         self.by_name: dict[str, Company] = {}
         self.by_site: dict[str, Company] = {}
         for c in db.scalars(select(Company)).all():
@@ -332,7 +332,7 @@ def agent_check_company(company_id: int, db: DB, run_id: int | None = None) -> C
 
 
 class AtsIn(BaseModel):
-    ats: Literal[ats.SUPPORTED]  # type: ignore[valid-type]  (ashby, lever, greenhouse, recruitee, teamtailor)
+    ats: Literal[ats.SUPPORTED]  # type: ignore[valid-type]  (voir ats.SUPPORTED)
     slug: Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")]
 
 

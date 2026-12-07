@@ -33,6 +33,25 @@ entreprises Y Combinator des promotions des 24 derniers mois, actives et qui rec
 (annuaire public republié par yc-oss). `YC_REGIONS` (ex. `Europe,Remote`) restreint aux régions voulues,
 `YC_IMPORT=false` désactive l'import. À la main : `python -m app.jobs yc`.
 
+**Boards des fonds (sans agent ni LLM)** : chaque semaine, `import_vc_boards` (`backend/app/vc_boards.py`) lit les
+job boards Getro des fonds (sources `vc_board` : General Catalyst, Accel, Insight, Khosla, Coatue, Thrive, Menlo,
+8VC par défaut ; l'agent peut en ajouter). Une page publique par entreprise du portefeuille donne son stade de
+levée, son type (privée / cotée) et ses offres actives : Mire garde les entreprises privées qui recrutent, de Seed
+à Série X, fondées il y a 12 ans au plus (`VC_FOUNDED_YEARS`), et lit le lien vers leur ATS sur une de leurs
+offres. Pages publiques seulement, robots.txt respecté, une page par seconde et par board. À la main :
+`python -m app.jobs vc-boards` ; `VC_BOARDS_IMPORT=false` désactive l'import.
+
+**Levées dans la presse (Gemini)** : chaque jour, `import_funding_news` (`backend/app/funding_news.py`) lit les
+flux RSS des sources `funding_radar` (TechCrunch Venture, Crunchbase News, Tech.eu, Sifted, SiliconANGLE, Tech
+Funding News, Maddyness, FrenchWeb par défaut), filtre les articles de levée par mots-clés, et Gemini (modèles bon
+marché) en extrait les levées en capital d'entreprises privées. Une entreprise inconnue est créée ; une levée plus
+récente que celle connue la remplace. Premier passage : `FUNDING_BACKFILL_PAGES` pages d'archives par flux (5).
+À la main : `python -m app.jobs levees [--pages N]` ; `FUNDING_NEWS=false` désactive la lecture.
+
+**Couverture** : `python -m app.jobs couverture` mesure, sur un jeu de contrôle d'entreprises qui ont levé et
+recrutent (`backend/app/coverage.py`, jamais ajoutées à la main), lesquelles la découverte a trouvées seule, avec
+un ATS lisible et des offres.
+
 **Passage « recherche »** : la découverte par les levées rate les entreprises dont la levée est ancienne ou
 discrète, mais qui recrutent aujourd'hui les profils des utilisateurs. Ce passage part des rôles et compétences
 des profils (anonymisés), cherche les offres correspondantes (ATS, Welcome to the Jungle, tableaux d'offres des
@@ -54,7 +73,8 @@ offres) ou leurs offres pertinentes sinon. Consignes : [`agent/prompt-recherche.
 et `agent/mire_api.py`. Aucune autre commande n'est autorisée.
 
 **Passage « offres »** (`-Kind offres`, chaque jeudi avec `install-task.ps1`) : beaucoup d'entreprises publient
-leurs offres ailleurs que sur un ATS que Mire lit seul (Ashby, Lever, Greenhouse, Recruitee, Teamtailor) :
+leurs offres ailleurs que sur un ATS que Mire lit seul (Ashby, Lever, Greenhouse, Recruitee, Teamtailor, Personio, Workable, Gem,
+YC) :
 Welcome to the Jungle, page Notion, page carrières du site, Workable… L'agent lit alors leur page d'offres
 publique, enregistre les offres tech ouvertes (`POST jobs`, `source` = la plateforme), ferme celles qui ont
 disparu et marque l'entreprise vérifiée. Il lit les pages comme un visiteur : jamais d'API privée ni de clé.
@@ -87,7 +107,7 @@ script ne démarre pas docker compose, et le jeton du `.env` local n'est jamais 
 | POST | `runs/{id}/finish` `{status, jobs_seen, companies_checked, summary, errors}` | Fin : Mire évalue les offres ajoutées pour chaque utilisateur et renvoie le résumé (top 5 par utilisateur) |
 | POST | `companies/bulk` `{companies: [...], run_id}` | Jusqu'à 100 entreprises en un appel (même règle que `companies`) |
 | POST | `companies` | Crée l'entreprise, ou complète les champs vides d'une existante (même nom ou même site) |
-| POST | `companies/{id}/check?run_id=` | Mire lit la liste des offres de l'ATS (Ashby, Lever, Greenhouse, Recruitee, Teamtailor) : ouvertes, fermées, nouvelles |
+| POST | `companies/{id}/check?run_id=` | Mire lit la liste des offres de l'ATS (Ashby, Lever, Greenhouse, Recruitee, Teamtailor, Personio, Workable, Gem, YC) : ouvertes, fermées, nouvelles |
 | POST | `companies/{id}/ats` `{ats, slug}` | Mire teste l'identifiant ; enregistré seulement s'il fonctionne et contient les offres de cette entreprise (une valeur cassée peut être remplacée) |
 | POST | `companies/{id}/checked` `{no_relevant_jobs}` | Vérifiée (sans offre pertinente : pas revérifiée au prochain passage) |
 | POST | `jobs` | Ajoute une offre (dédoublonnée : 409 avec `existing_id` ; non vérifiée ouverte et publiée il y a plus de 2 mois : 422) |

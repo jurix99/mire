@@ -35,7 +35,7 @@ Une source = un endroit où chercher. Champs : nom, type, comment chercher (URL 
 
 | Type | Exemples réels | Lecture automatique |
 |---|---|---|
-| ATS (logiciel de recrutement) | Ashby, Lever, Greenhouse, Teamtailor, Recruitee | Oui, via leurs API publiques (voir §4) |
+| ATS (logiciel de recrutement) | Ashby, Lever, Greenhouse, Teamtailor, Recruitee, Personio, Workable, Gem ; page « Jobs » YC d'une entreprise | Oui, via leurs API publiques (YC : JSON de la page, puis page de chaque nouvelle offre ; voir §4) |
 | Job boards | Welcome to the Jungle, YC Work at a Startup, Station F (HAL), Licorne Society, Bluecoders (sur WTTJ) | Oui (pages web) |
 | Job boards de fonds VC | Index Ventures, Seedcamp, Frst, Kima, Partech, Elaia, Serena, Entrepreneurs First, Northzone, SV Angel | Oui, sauf certains qui bloquent la lecture auto |
 | Radars de levées de fonds | Les Pépites Tech (récap hebdo), Screeningpass, Multeam, Maddyness, Sifted | Oui : sert à découvrir des ENTREPRISES, pas des offres |
@@ -70,6 +70,7 @@ Une page d'offre reste souvent en ligne après fermeture (cas réels : Huscarl, 
 - Lever : `https://api.lever.co/v0/postings/<slug>`
 - Greenhouse : `https://boards-api.greenhouse.io/v1/boards/<slug>/jobs`
 - Teamtailor : `https://<entreprise>.teamtailor.com/jobs`
+- Personio : `https://<entreprise>.jobs.personio.de/xml` ; Workable : `https://apply.workable.com/api/v1/widget/accounts/<entreprise>` ; Gem : `https://api.gem.com/job_board/v0/<entreprise>/job_posts/`
 - YC : `https://www.ycombinator.com/companies/<entreprise>/jobs`
 - sinon la page carrières.
 
@@ -179,9 +180,10 @@ Fonctionnement attendu :
 
 | Processus | Fréquence | Qui | Rôle |
 |---|---|---|---|
-| 1. Découverte | chaque lundi à 7h43 | agent Claude Code local | entreprises françaises ayant levé des fonds ; ATS + identifiant (testé par Mire) |
-| 2. Collecte | chaque jour (6h30) | Mire, sans LLM | toutes les offres des ATS lisibles (Ashby, Lever, Greenhouse, Recruitee), description complète ; fermeture des offres disparues ; détection automatique des ATS inconnus |
+| 1. Découverte | chaque lundi à 7h43 | agent Claude Code local | entreprises ayant levé des fonds (France, Europe, monde) ; ATS + identifiant (testé par Mire) |
+| 1 bis. Découverte automatique | chaque jour / chaque semaine | Mire (presse : Gemini ; le reste sans LLM) | levées annoncées dans la presse (flux RSS), portefeuilles qui recrutent sur les job boards des fonds (Getro), promotions YC récentes ; mesurée par `python -m app.jobs couverture` |
+| 2. Collecte | chaque jour (6h30) | Mire, sans LLM | toutes les offres des ATS lisibles (Ashby, Lever, Greenhouse, Recruitee, Teamtailor, Personio, Workable, Gem, YC), description complète ; fermeture des offres disparues ; détection automatique des ATS inconnus (liens des pages carrières, /careers et /jobs, offres des boards des fonds) ; un tableau disparu (404) est redétecté |
 | 3. Pertinence | en continu | Mire | pré-filtre gratuit (exclusions, métier hors cible, lieu à l'étranger) puis Gemini, pour chaque utilisateur |
 
-Les entreprises dont l'ATS n'est pas lisible automatiquement (Welcome to the Jungle, Teamtailor, Gem, YC…)
+Les entreprises dont l'ATS n'est pas lisible automatiquement (Welcome to the Jungle, Gem, Workable…)
 restent du ressort de l'agent, qui peut y ajouter les offres pertinentes.

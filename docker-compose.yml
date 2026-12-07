@@ -33,6 +33,7 @@ services:
       # Embeddings en local (groupe uv « worker ») : modèle multilingue (~220 Mo) téléchargé au premier calcul,
       # avec les certificats système (proxy HTTPS de l'entreprise)
       FASTEMBED_CACHE_PATH: /models
+      EMBEDDING_THREADS: "2"          # le worker local partage le processus de l'API : l'interface reste réactive
       SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
     volumes:
       - ./backend:/app

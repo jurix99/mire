@@ -51,7 +51,11 @@ class FastEmbedder:
     def __init__(self, model_name: str = MODEL_NAME, cache_dir: str | None = None):
         from fastembed import TextEmbedding  # import paresseux : jamais chargé par l'API
 
-        self.model = TextEmbedding(model_name, cache_dir=cache_dir or os.environ.get("FASTEMBED_CACHE_PATH"))
+        # EMBEDDING_THREADS : cœurs utilisés par le modèle (par défaut : tous). En local, le worker tourne dans le
+        # processus de l'API : limité, pour que l'interface reste réactive pendant un gros import d'offres
+        threads = int(os.environ.get("EMBEDDING_THREADS") or 0) or None
+        self.model = TextEmbedding(model_name, cache_dir=cache_dir or os.environ.get("FASTEMBED_CACHE_PATH"),
+                                   threads=threads)
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         return [[float(x) for x in v] for v in self.model.embed(list(texts), batch_size=32)]

@@ -195,7 +195,7 @@ class CompanyPatch(BaseModel):
     investors: Text
     description: Text
     logo_url: HttpUrl
-    ats: Annotated[str | None, Field(default=None, pattern="^(ashby|lever|greenhouse|teamtailor|recruitee|yc|autre)$")] = None
+    ats: Annotated[str | None, Field(default=None, pattern="^(ashby|lever|greenhouse|teamtailor|recruitee|yc|personio|workable|gem|autre)$")] = None
     ats_slug: Annotated[str | None, Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")] = None
     careers_url: HttpUrl
     headcount: Annotated[str | None, Field(default=None, max_length=40)] = None
@@ -301,6 +301,14 @@ class JobOut(JobMini):
     salary_min_keur: int | None = None
     salary_max_keur: int | None = None
     city: str | None = None
+
+
+class FeedOut(BaseModel):
+    """GET /api/jobs/feed : offres proposées (plus proches du profil, reclassées), J'aime et écartées."""
+
+    jobs: list[JobOut]
+    total: int  # offres ouvertes qui passent les filtres
+    limit: int  # taille de « Pour vous » demandée
 
 
 class ManualScoreIn(BaseModel):

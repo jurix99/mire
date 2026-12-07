@@ -23,7 +23,7 @@ from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from .db import get_db
@@ -393,22 +393,43 @@ FULL_ACCESS = Access()
 def rank_jobs(db: Session, user: User, job_ids: list[int]) -> list[int]:
     """Offres classées par pertinence pour l'utilisateur : retenues avant écartées, puis note (corrigée, sinon
     calculée), similarité de la présélection, et enfin les plus récentes. Sans évaluation : après les notées."""
-    assessed = {a.job_id: a for a in db.scalars(select(JobAssessment).where(
-        JobAssessment.user_id == user.id, JobAssessment.job_id.in_(job_ids or [-1])))}
-    dates = {jid: _ref_date(p, c) for jid, p, c in db.execute(
-        select(Job.id, Job.published_on, Job.created_at).where(Job.id.in_(job_ids or [-1])))}
+    wanted = set(job_ids)
+    # Colonnes seulement, et sans « IN (18 000 ids) » : filtré ici (appelé avec toutes les offres ouvertes)
+    assessed = {jid: row for jid, *row in db.execute(select(
+        JobAssessment.job_id, JobAssessment.manual_score, JobAssessment.score, JobAssessment.similarity,
+        JobAssessment.verdict).where(JobAssessment.user_id == user.id)) if jid in wanted}
+    dates = {jid: _ref_date(p, c) for jid, p, c in db.execute(select(Job.id, Job.published_on, Job.created_at))
+             if jid in wanted}
 
     def key(job_id: int):
-        a = assessed.get(job_id)
-        score = None if a is None else (a.manual_score if a.manual_score is not None else a.score)
-        similarity = a.similarity if a is not None and a.similarity is not None else 0
-        return (a is not None and a.verdict == "ecartee", score is None, -float(score or 0),
-                -float(similarity), -dates[job_id].timestamp(), job_id)
+        manual, auto, similarity, verdict = assessed.get(job_id, (None, None, None, None))
+        score = manual if manual is not None else auto
+        return (verdict == "ecartee", score is None, -float(score or 0),
+                -float(similarity or 0), -dates[job_id].timestamp(), job_id)
 
     return sorted(job_ids, key=key)
 
 
+ACCESS_CACHE = "mire_access"
+
+
+@event.listens_for(Session, "after_commit")
+@event.listens_for(Session, "after_rollback")
+def _forget_access(session: Session) -> None:
+    """Droits calculés pour la requête : oubliés dès qu'une écriture est validée ou annulée."""
+    session.info.pop(ACCESS_CACHE, None)
+
+
 def access_for(db: Session, user: User) -> Access:
+    """Droits de l'utilisateur, calculés UNE fois par requête (session) : le classement de toutes les offres
+    ouvertes qu'il demande est coûteux, et /api/me, /api/jobs, /api/companies en ont besoin plusieurs fois."""
+    cache = db.info.setdefault(ACCESS_CACHE, {})
+    if user.id not in cache:
+        cache[user.id] = _access_for(db, user)
+    return cache[user.id]
+
+
+def _access_for(db: Session, user: User) -> Access:
     plan = plan_of(db, user)
     if plan == "pro":
         return FULL_ACCESS
@@ -443,17 +464,18 @@ _LOREM = ("lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod
           "id est laborum").split()
 
 
+PLACEHOLDER_MAX = 1500
+# Texte factice mélangé une fois, dans lequel chaque valeur floutée prend un extrait au hasard : un seul tirage
+# par valeur (au lieu d'un par mot : 4 millions de tirages pour une liste de 18 000 offres floutées)
+_LOREM_TEXT = " ".join(_rng.choice(_LOREM) for _ in range(PLACEHOLDER_MAX // 2))
+
+
 def placeholder(length: int) -> str:
     """Texte factice de longueur voisine (arrondie) : seule la longueur de la vraie valeur est utilisée."""
     step = 10 if length < 200 else 100
-    target = max(6, min(1500, round(length / step) * step))
-    words: list[str] = []
-    size = 0
-    while size < target:
-        w = _rng.choice(_LOREM)
-        words.append(w)
-        size += len(w) + 1
-    return " ".join(words)[:target].strip().capitalize()
+    target = max(6, min(PLACEHOLDER_MAX, round(length / step) * step))
+    start = _LOREM_TEXT.find(" ", _rng.randrange(len(_LOREM_TEXT) - target - 20)) + 1
+    return _LOREM_TEXT[start:start + target].strip().capitalize()
 
 
 def lock(value: Any) -> Locked | None:

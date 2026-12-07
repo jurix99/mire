@@ -3,7 +3,8 @@
 Pour chaque entreprise du référentiel :
 1. ATS inconnu : détection automatique (URL carrières / site, identifiants probables), au plus une fois par
    semaine par entreprise ;
-2. ATS lisible (Ashby, Lever, Greenhouse, Recruitee) : lecture de la liste actuelle des offres ;
+2. ATS lisible (Ashby, Lever, Greenhouse, Recruitee, Teamtailor, page « Jobs » YC) : lecture de la liste
+   actuelle des offres (YC : description lue offre par offre, pour les nouvelles seulement) ;
    offres connues -> ouverture vérifiée (et champs vides complétés), absentes -> fermées ;
    nouvelles offres -> ajoutées avec leur description complète, QUELLE QUE SOIT leur date de publication (une
    offre encore listée par l'ATS est ouverte : une offre publiée il y a 4 mois peut toujours recruter) ; doublons :
@@ -51,9 +52,21 @@ def needs_detection(company: Company, now: datetime) -> bool:
     return probed is None or now - probed >= PROBE_EVERY
 
 
-def prefetch(companies: list[Company], fetch, detect, workers: int, now: datetime):
+def known_ids(db: Session, companies: list[Company]) -> dict[int, set[str]]:
+    """ats_job_id des offres déjà connues, par entreprise (pour ne chercher que les descriptions des nouvelles)."""
+    out: dict[int, set[str]] = {c.id: set() for c in companies}
+    rows = db.execute(select(Job.company_id, Job.ats_job_id).where(
+        Job.company_id.in_(list(out)), Job.ats_job_id.is_not(None)))
+    for company_id, ats_job_id in rows:
+        out[company_id].add(ats_job_id)
+    return out
+
+
+def prefetch(companies: list[Company], fetch, detect, workers: int, now: datetime,
+             known: dict[int, set[str]] | None = None, complete=ats.complete_postings):
     """Détection et lecture des ATS d'un paquet d'entreprises, en parallèle, SANS accès à la base.
 
+    Les descriptions données offre par offre (YC) sont aussi lues ici, pour les offres hors `known`.
     Retourne (fetch, detect) qui servent ces résultats, puis retombent sur les vrais en cas d'absence."""
     from types import SimpleNamespace
 
@@ -70,9 +83,11 @@ def prefetch(companies: list[Company], fetch, detect, workers: int, now: datetim
                 detections[company.id] = target = detect(company, fetch)
             if target is not None and target not in boards:
                 try:
-                    boards[target] = fetch(*target)
+                    boards[target] = postings = fetch(*target)
                 except ats.ATSError as exc:
                     boards[target] = exc
+                else:
+                    complete(target[0], postings, (known or {}).get(company.id, set()))
         except Exception as exc:  # noqa: BLE001  (refait en séquentiel, où l'erreur est consignée)
             log.info("Lecture anticipée %s : %s", company.name, exc)
 
@@ -109,11 +124,14 @@ def posting_to_job(company: Company, p: ats.Posting, now: datetime) -> Job:
 
 
 def collect_company(db: Session, company: Company, fetch=ats.fetch_postings, detect=ats.detect_ats,
-                    now: datetime | None = None) -> dict:
-    """Collecte les offres d'une entreprise. Retourne des compteurs (sans commit final)."""
+                    now: datetime | None = None, complete=ats.complete_postings) -> dict:
+    """Collecte les offres d'une entreprise. Retourne des compteurs (sans commit final).
+
+    YC : une nouvelle offre dont la description n'a pas pu être lue est reportée au passage suivant (une offre
+    sans description serait mal évaluée)."""
     now = now or datetime.now(UTC)
     stats = {"company_id": company.id, "detected": None, "added": [], "closed": 0, "verified": 0,
-             "duplicates": 0, "error": None}
+             "duplicates": 0, "deferred": 0, "error": None}
     if company.ats not in ats.SUPPORTED or not company.ats_slug:
         if company.ats and company.ats not in ats.SUPPORTED:
             stats["error"] = f"ATS {company.ats} : lecture automatique impossible"
@@ -131,11 +149,23 @@ def collect_company(db: Session, company: Company, fetch=ats.fetch_postings, det
     result = ats.check_company(db, company, fetch)
     if result.error:
         stats["error"] = result.error
+        if result.board_gone and not stats["detected"]:
+            # Ancien tableau disparu (ex. Mistral a quitté Lever) : ATS oublié, redétecté au prochain passage
+            log.info("%s : tableau %s/%s introuvable, ATS à redétecter", company.name, company.ats, company.ats_slug)
+            company.ats = company.ats_slug = company.ats_probed_at = None
+            stats["error"] += " (ATS à redétecter)"
         return stats
     stats["closed"], stats["verified"] = len(result.closed), len(result.verified)
+    new = []
     for p in result.new_postings:
         if find_duplicate(db, company.id, p.title, p.url):
             stats["duplicates"] += 1
+        else:
+            new.append(p)
+    complete(company.ats, new)  # déjà fait pendant la lecture anticipée : ne relit que ce qui manque
+    for p in new:
+        if company.ats == "yc" and p.description is None:
+            stats["deferred"] += 1
             continue
         job = posting_to_job(company, p, now)
         db.add(job)
@@ -155,7 +185,7 @@ def mark_interrupted(db: Session, older_than: timedelta = timedelta()) -> None:
 
 
 def collect_all(db: Session, fetch=ats.fetch_postings, detect=ats.detect_ats,
-                concurrency: int | None = None) -> SearchRun:
+                concurrency: int | None = None, complete=ats.complete_postings) -> SearchRun:
     """Collecte pour tout le référentiel ; enregistre et retourne le passage.
 
     Par paquets : lecture réseau des ATS en parallèle (prefetch), puis écritures en base une entreprise après
@@ -174,10 +204,11 @@ def collect_all(db: Session, fetch=ats.fetch_postings, detect=ats.detect_ats,
         chunk_fetch = chunk_detect = None
         for i, company in enumerate(companies):
             if i % COLLECT_CHUNK == 0:
-                chunk_fetch, chunk_detect = prefetch(companies[i:i + COLLECT_CHUNK], fetch, detect, workers,
-                                                     datetime.now(UTC))
+                chunk = companies[i:i + COLLECT_CHUNK]
+                chunk_fetch, chunk_detect = prefetch(chunk, fetch, detect, workers, datetime.now(UTC),
+                                                     known_ids(db, chunk), complete)
             try:
-                s = collect_company(db, company, chunk_fetch, chunk_detect)
+                s = collect_company(db, company, chunk_fetch, chunk_detect, complete=complete)
                 db.commit()
             except Exception as exc:  # une entreprise en échec ne bloque pas les autres
                 db.rollback()

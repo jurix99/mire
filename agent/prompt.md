@@ -6,7 +6,7 @@ Mire fonctionne en trois processus (voir `docs/processus-recherche.md` et `docs/
 1. **Découverte (toi)** : recenser les entreprises qui ont levé des fonds, dans la ZONE et la PÉRIODE données à
    la fin de ce message.
 2. **Collecte (Mire, chaque jour, sans toi)** : Mire détecte lui-même l'ATS de chaque entreprise (Ashby, Lever,
-   Greenhouse, Recruitee, Teamtailor), lit toutes ses offres, les ajoute et ferme celles qui disparaissent.
+   Greenhouse, Recruitee, Teamtailor, Personio, Workable, Gem, page « Jobs » d'une entreprise YC), lit toutes ses offres, les ajoute et ferme celles qui disparaissent.
 3. **Pertinence (Mire)** : chaque offre est évaluée pour chaque utilisateur avec son profil.
 
 Ton travail est donc de **constituer le référentiel d'entreprises le plus complet possible**, pas de chercher des
@@ -25,8 +25,10 @@ offres ni des identifiants d'ATS (Mire s'en charge). Plus le référentiel est c
   une page.
 
 ## Périmètre commun
-- Entreprises ayant levé des fonds de **Seed à Série C** pendant la période (un pré-seed trouvé en chemin est
-  accepté). Tous secteurs tech et deeptech, pas seulement l'IA. Pas de grand groupe, pas de cabinet de conseil.
+- Entreprises ayant levé des fonds pendant la période, **du Seed aux tours de croissance (Série D, E…)** tant
+  qu'elles ne sont pas cotées : les scale-ups qui lèvent gros recrutent le plus (exemples du type d'entreprise
+  recherché : Wonderful, Parloa, HappyRobot). Un pré-seed trouvé en chemin est accepté. Tous secteurs tech et
+  deeptech, pas seulement l'IA. Pas de grand groupe coté, pas de cabinet de conseil.
 - **Période** : dates des ANNONCES de levée, données à la fin de ce message. Rien d'antérieur.
 
 ## Selon la zone
@@ -63,8 +65,10 @@ Pour chaque liste parcourue : lis TOUTES les levées de la zone, pas seulement l
    nom, un site, un pays, une levée suffisent ; le reste est facultatif.
 5. **ATS (facultatif)** : Mire détecte l'ATS automatiquement. Ne cherche l'identifiant que si tu le vois sans
    effort (lien `jobs.ashbyhq.com/<slug>`, `jobs.lever.co/<slug>`, `boards.greenhouse.io/<slug>`,
-   `<slug>.recruitee.com`, `<slug>.teamtailor.com` sur la page carrières) : `POST companies/<id>/ats
-   '{"ats": "...", "slug": "..."}'` (Mire teste l'identifiant). Sinon renseigne `careers_url`.
+   `<slug>.recruitee.com`, `<slug>.teamtailor.com`, `<slug>.jobs.personio.de`, `apply.workable.com/<slug>`,
+   `jobs.gem.com/<slug>`, `ycombinator.com/companies/<slug>/jobs` (ats `yc`) sur la page
+   carrières) : `POST companies/<id>/ats '{"ats": "...", "slug": "..."}'` (Mire teste l'identifiant). Sinon
+   renseigne `careers_url` (pour une entreprise YC sans autre page d'offres : sa page YC `…/jobs`).
 6. **Sources** : ajoute les radars de levées et listes utiles que tu découvres (`POST sources`, avec `run_id`),
    complète les URL manquantes, note ce qui sert de mémoire (`PATCH sources/<id>` avec `notes_append`, ex.
    « Europe : liste du mois de septembre entièrement lue »). Tu ne désactives ni ne supprimes jamais une source.

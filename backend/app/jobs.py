@@ -2,7 +2,7 @@
 
   daily              collecte sur les ATS (lecture réseau en parallèle), embeddings des nouvelles offres,
                      classement sur la liste fermée (CLASSIFY_MAX_PER_RUN offres, le reste en tâche classify_jobs),
-                     import YC hebdomadaire, une tâche match_user par utilisateur (Pro d'abord) traitée par les
+                     import YC et boards des fonds (vc_boards.py) hebdomadaires, levées de la presse (funding_news.py), une tâche match_user par utilisateur (Pro d'abord) traitée par les
                      workers en parallèle et par ce job (drain), récapitulatifs par e-mail (digest.py) une fois les
                      évaluations finies, puis rafraîchissement des agrégats du marché. Ping HEALTHCHECK_DAILY_URL (healthchecks.io) à la fin s'il est défini, /fail sinon.
   worker             traite la file de tâches (table tasks) jusqu'à ce qu'elle soit vide, ou --max-seconds.
@@ -118,6 +118,16 @@ def daily(db: Session, llm=None, fetch=None, embedder=None) -> dict:
 
     if yc.due(db):
         tasks.enqueue(db, "import_yc", dedup_key="import_yc")
+    # Entreprises financées qui recrutent, lues sur les job boards des fonds (Getro), une fois par semaine
+    from . import vc_boards
+
+    if vc_boards.due(db):
+        tasks.enqueue(db, "import_vc_boards", dedup_key="import_vc_boards")
+    # Levées annoncées dans la presse (flux RSS, extraction Gemini), chaque jour
+    from . import funding_news
+
+    if funding_news.due(db):
+        tasks.enqueue(db, "import_funding_news", dedup_key="import_funding_news")
 
     # Pertinence : UNE tâche par utilisateur (présélection puis évaluation Gemini), Pro d'abord. Les workers
     # (KEDA, plusieurs en parallèle) les prennent ; ce job en traite aussi, puis attend la fin des autres avant
@@ -285,6 +295,11 @@ def main(argv: list[str] | None = None) -> int:
     cls.add_argument("--all", action="store_true", help="reclasse tout le stock")
     sub.add_parser("restore-check", help="vérifie une base restaurée (RESTORE_HOST), en lecture seule")
     sub.add_parser("yc", help="importe les entreprises YC récentes qui recrutent")
+    vcb = sub.add_parser("vc-boards", help="importe les entreprises des job boards des fonds (Getro)")
+    vcb.add_argument("--complet", action="store_true", help="relit toutes les entreprises (pas seulement les nouvelles)")
+    sub.add_parser("couverture", help="entreprises du jeu de contrôle trouvées seules par la découverte")
+    lev = sub.add_parser("levees", help="importe les levées annoncées dans la presse (flux RSS + Gemini)")
+    lev.add_argument("--pages", type=int, default=None, help="pages d'archives par flux")
     args = parser.parse_args(argv)
     if args.command == "yc":
         from . import yc
@@ -292,6 +307,28 @@ def main(argv: list[str] | None = None) -> int:
 
         with SessionLocal() as db:
             log.info("Import YC : %s", yc.import_recent(db))
+        return 0
+    if args.command == "levees":
+        from . import funding_news
+        from .db import SessionLocal
+        from .llm import get_llm
+
+        with SessionLocal() as db:
+            log.info("Levées : %s", funding_news.import_news(db, get_llm(), pages=args.pages))
+        return 0
+    if args.command == "couverture":
+        from . import coverage
+        from .db import SessionLocal
+
+        with SessionLocal() as db:
+            print(coverage.render(coverage.report(db)))
+        return 0
+    if args.command == "vc-boards":
+        from . import vc_boards
+        from .db import SessionLocal
+
+        with SessionLocal() as db:
+            log.info("Boards des fonds : %s", vc_boards.import_boards(db, full=args.complet))
         return 0
     if args.command == "daily":
         return cmd_daily()

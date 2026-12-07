@@ -15,6 +15,9 @@ os.environ.setdefault("SESSION_SECRET", "test-secret")
 os.environ["SEED_DEMO"] = "false"
 os.environ["COLLECTOR"] = "false"  # pas de collecte réseau pendant les tests
 os.environ["YC_IMPORT"] = "false"  # ni d'import de l'annuaire YC (tests de yc.py : source simulée)
+# ni de lecture des boards des fonds ou de la presse par la tâche quotidienne (leurs tests simulent les sources)
+os.environ["VC_BOARDS_IMPORT"] = "false"
+os.environ["FUNDING_NEWS"] = "false"
 os.environ["GEMINI_API_KEY"] = ""  # aucun appel réseau : les tests injectent un faux client Gemini
 
 from fastapi.testclient import TestClient  # noqa: E402

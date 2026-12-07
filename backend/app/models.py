@@ -166,7 +166,7 @@ class Company(TimestampMixin, Base):
     logo_fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # Découverte « entreprise d'abord » : ATS + identifiant, page carrières, dernière vérification
-    ats: Mapped[str | None] = mapped_column(String(30))  # ashby | lever | greenhouse | teamtailor | recruitee | yc | autre
+    ats: Mapped[str | None] = mapped_column(String(30))  # ashby | lever | greenhouse | teamtailor | recruitee | yc | personio | workable | gem | autre
     ats_slug: Mapped[str | None] = mapped_column(String(120))
     careers_url: Mapped[str | None] = mapped_column(String(1000))
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
