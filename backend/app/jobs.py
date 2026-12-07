@@ -300,7 +300,28 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("couverture", help="entreprises du jeu de contrôle trouvées seules par la découverte")
     lev = sub.add_parser("levees", help="importe les levées annoncées dans la presse (flux RSS + Gemini)")
     lev.add_argument("--pages", type=int, default=None, help="pages d'archives par flux")
+    exp = sub.add_parser("export-catalogue", help="écrit entreprises, offres et sources dans un fichier (sans comptes)")
+    exp.add_argument("path")
+    imp = sub.add_parser("import-catalogue", help="fusionne un fichier export-catalogue dans la base")
+    # Fichier ou lien https (job ponctuel en production : lien signé passé en secret, voir docs/deploiement-azure.md)
+    imp.add_argument("path", nargs="?", default=os.environ.get("CATALOGUE_URL"),
+                     help="fichier ou lien https (défaut : variable CATALOGUE_URL)")
+    imp.add_argument("--essai", action="store_true", help="compte ce qui serait fait, sans rien enregistrer")
     args = parser.parse_args(argv)
+    if args.command in ("export-catalogue", "import-catalogue"):
+        from . import catalogue
+        from .db import SessionLocal
+
+        with SessionLocal() as db:
+            if args.command == "export-catalogue":
+                log.info("Catalogue exporté : %s", catalogue.export(db, args.path))
+            else:
+                if not args.path:
+                    parser.error("import-catalogue : fichier, lien ou CATALOGUE_URL")
+                path = catalogue.download(args.path) if args.path.startswith("https://") else args.path
+                stats = catalogue.import_file(db, path, dry_run=args.essai)
+                log.info("Catalogue importé%s : %s", " (essai, rien d'enregistré)" if args.essai else "", stats)
+        return 0
     if args.command == "yc":
         from . import yc
         from .db import SessionLocal

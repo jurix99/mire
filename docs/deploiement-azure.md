@@ -182,6 +182,8 @@ Passez la variable `MIRE_APPS_ENABLED` à `true`, puis relancez *Deploy* (*Run w
    az containerapp hostname bind -g rg-mire-prod -n mire-api --hostname <domaine> \
      --environment cae-mire-prod --validation-method CNAME
    ```
+   Pour un domaine racine (enregistrement `A`), `--validation-method HTTP`. Chez Cloudflare, l'enregistrement
+   reste en « DNS only » (nuage gris) : derrière le proxy Cloudflare, la validation échoue.
    Azure renouvelle ensuite le certificat tout seul. Terraform ignore la liaison (`ignore_changes`), donc il ne
    la défait pas.
 
@@ -252,6 +254,30 @@ rm -rf restore
 
 Supprimez ensuite le paquet `mire-restore` sur GitHub (*Packages → mire-restore → Package settings → Delete*).
 Les embeddings sont recalculés au premier passage du worker (tâche `embed_jobs`) ou du job quotidien.
+
+### Importer seulement le catalogue (production déjà utilisée)
+
+Quand la production a déjà des comptes, on ne remplace pas la base : on y fusionne le catalogue local
+(entreprises, offres avec leurs embeddings et leur classement, compétences, sources, mémoire des liens de presse
+et des boards déjà lus). Comptes, process, évaluations et abonnements ne sont ni exportés ni touchés. Une
+entreprise déjà connue (même nom ou même site) est complétée, pas dupliquée ; une offre déjà connue (même URL)
+aussi. Relancer l'import ne crée rien de plus.
+
+```sh
+# Une fois : connexion à Azure (sans az installé, image officielle)
+export AZ="docker run --rm -v $HOME/.azure:/root/.azure -v $HOME/mire-catalogue:$HOME/mire-catalogue \
+  mcr.microsoft.com/azure-cli az"
+$AZ login --use-device-code
+
+ESSAI=1 sh scripts/import-catalogue-prod.sh   # compte ce qui serait créé ou complété, sans rien enregistrer
+sh scripts/import-catalogue-prod.sh           # import (une seule transaction : tout ou rien)
+```
+
+Le script exporte le catalogue (`python -m app.jobs export-catalogue`), le dépose dans un conteneur privé du
+compte de stockage du state avec un lien en lecture valable une heure, puis lance un job ponctuel
+`mire-catalogue` avec l'image `mire-worker` déployée (base et PAT GHCR lus dans Key Vault) qui exécute
+`python -m app.jobs import-catalogue` sur ce lien. Le job, le fichier déposé et la copie locale sont supprimés à
+la fin, même en cas d'échec. L'image doit contenir la commande : code fusionné sur `main` et *Deploy* terminé.
 
 ## Exploitation
 
