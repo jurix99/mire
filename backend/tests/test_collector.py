@@ -127,6 +127,31 @@ def test_collect_all_records_a_run(db, catalog, monkeypatch):
     assert db.scalar(select(SearchRun)).summary.startswith("Collecte : 2 entreprises, 1 offres ajoutées")
 
 
+def test_collect_all_reads_boards_in_parallel_once(db, monkeypatch):
+    """Lecture réseau en parallèle (fils), écritures en base séquentielles ; chaque tableau lu une seule fois."""
+    import threading
+
+    monkeypatch.setattr(collector, "COLLECT_CHUNK", 3)  # plusieurs paquets
+    names = [f"Boite{i}" for i in range(7)]
+    db.add_all([Company(name=n, slug=n.lower(), ats="ashby", ats_slug=n.lower()) for n in names[:6]])
+    db.add(Company(name="Boite6", slug="boite6", website="https://boite6.com"))  # ATS à détecter
+    db.commit()
+    threads = set()
+    fake = boards({**{("ashby", n.lower()): [posting(f"{n}-1", "Backend Engineer", desc=f"{n} backend")]
+                      for n in names}})
+
+    def fetch(kind, slug):
+        threads.add(threading.current_thread().name)
+        return fake(kind, slug)
+
+    run = collector.collect_all(db, fetch=fetch, detect=lambda c, f: ("ashby", "boite6") if c.name == "Boite6"
+                                else None, concurrency=4)
+    assert run.status == "termine" and run.jobs_added == 7 and run.companies_checked == 7
+    assert sorted(fake.calls) == sorted(set(fake.calls))  # aucun tableau relu en séquentiel
+    assert any(t.startswith("mire-collect") for t in threads)
+    assert db.scalar(select(Company).where(Company.name == "Boite6")).ats_slug == "boite6"
+
+
 def test_next_run_at_is_tomorrow_after_the_hour():
     now = datetime(2026, 11, 19, 12, 0, tzinfo=UTC)
     nxt = collector.next_run_at(now, "06:30")
@@ -340,3 +365,189 @@ def test_detection_reads_ats_link_in_careers_page():
     assert ats.detect_ats(mistral, fetch, get_page=lambda url: pages.get(url, "")) == ("lever", "mistral-hq")
     embed = '<script src="https://boards.greenhouse.io/embed/job_board/js?for=acmecorp"></script>'
     assert ats.ats_links(embed) == [("greenhouse", "acmecorp")]
+
+
+# --- YC : page « Jobs » d'une entreprise, descriptions offre par offre ---------------------------------
+
+
+def yc_page(component: str, props: dict) -> str:
+    """Page YC minimale : JSON Inertia échappé dans l'attribut data-page (comme sur ycombinator.com)."""
+    import html
+    import json
+
+    data = html.escape(json.dumps({"component": component, "props": props}), quote=True)
+    return f'<html><body><div id="app" data-page="{data}"></div></body></html>'
+
+
+YC_BOARD = yc_page("WaasShowJobsPage", {"company": {"slug": "happyrobot", "name": "HappyRobot"}, "jobPostings": [
+    {"id": 89409, "title": "Strategy & Operations", "url": "/companies/happyrobot/jobs/zPohQWs-strategy-operations",
+     "location": "Madrid, MD, ES / Remote (Madrid, MD, ES)", "salaryRange": "€45K - €65K", "prettyRole": "Operations",
+     "createdAt": "10 months"},
+    {"id": 90001, "title": "Forward Deployed Engineer", "url": "/companies/happyrobot/jobs/abc-fde",
+     "location": "San Francisco, CA, US", "createdAt": "3 days"},
+    {"id": 90002, "title": "Lien externe", "url": "https://ailleurs.example/job"},  # ignorée : pas une page YC
+]})
+
+
+def yc_job(description: str) -> str:
+    return yc_page("WaasShowJobPage", {"job": {
+        "description": description, "type": "Full-time", "minExperience": "3+ years", "visa": "US citizen/visa only",
+        "skills": [{"name": "Python"}, "Go"], "equityRange": ""}})
+
+
+def test_yc_board_parsing_and_descriptions():
+    import httpx
+
+    posts = ats.parse_postings("yc", YC_BOARD)
+    assert [p.ats_job_id for p in posts] == ["89409", "90001"]
+    first = posts[0]
+    assert first.url == "https://www.ycombinator.com/companies/happyrobot/jobs/zPohQWs-strategy-operations"
+    assert (first.title, first.salary, first.department, first.work_mode) == (
+        "Strategy & Operations", "€45K - €65K", "Operations", "remote")
+    assert first.description is None and first.published_on == date.today() - timedelta(days=300)
+    assert ats.board_url("yc", "happyrobot") == "https://www.ycombinator.com/companies/happyrobot/jobs"
+    with pytest.raises(ats.ATSError):
+        ats.parse_postings("yc", "<html>sans données</html>")
+
+    pages = {"/companies/happyrobot/jobs": YC_BOARD,
+             "/companies/happyrobot/jobs/zPohQWs-strategy-operations": yc_job("**About HappyRobot**\n\nOps role")}
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, text=pages[request.url.path]) if request.url.path in pages else httpx.Response(500)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    posts = ats.fetch_postings("yc", "happyrobot", client=client)
+    known = {"90001"}  # déjà dans Mire : sa page n'est pas relue
+    ats.complete_postings("yc", posts, known, client=client)
+    assert posts[0].description.startswith("**About HappyRobot**\n\nOps role\n\nType: Full-time")
+    assert "Minimum experience: 3+ years" in posts[0].description and "Skills: Python, Go" in posts[0].description
+    assert posts[1].description is None and seen.count("/companies/happyrobot/jobs/abc-fde") == 0
+    # Page d'offre en erreur : description laissée vide, sans exception
+    ats.complete_postings("yc", posts, set(), client=client)
+    assert posts[1].description is None
+    # Autre ATS : rien à compléter, aucun appel
+    before = len(seen)
+    ats.complete_postings("ashby", [posting("1", "x", desc=None)], client=client)
+    assert len(seen) == before
+
+
+def test_detect_yc_last_and_never_guessed():
+    yc_only = Company(name="HappyRobot", slug="happyrobot", website="https://happyrobot.ai",
+                      careers_url="https://www.ycombinator.com/companies/happyrobot/jobs")
+    board = ats.parse_postings("yc", YC_BOARD)
+    fetch = boards({("yc", "happyrobot"): board})
+    assert ats.detect_ats(yc_only, fetch, get_page=lambda url: "") == ("yc", "happyrobot")
+    assert fetch.calls[-1] == ("yc", "happyrobot")  # essayé après les identifiants devinés
+    assert not any(kind == "yc" for kind, _ in fetch.calls[:-1])  # jamais deviné
+    # Un vrai ATS trouvé sur le site passe avant la page YC
+    pages = {"https://happyrobot.ai": '<a href="https://jobs.ashbyhq.com/happyrobot">Careers</a>'}
+    fetch = boards({("yc", "happyrobot"): board,
+                    ("ashby", "happyrobot"): [posting("1", "Engineer", desc="Join HappyRobot")]})
+    assert ats.detect_ats(yc_only, fetch, get_page=lambda url: pages.get(url, "")) == ("ashby", "happyrobot")
+    # Sans lien YC, aucune requête vers YC
+    other = Company(name="Inconnue", slug="inconnue", website="https://inconnue.io")
+    fetch = boards({})
+    ats.detect_ats(other, fetch, get_page=lambda url: "")
+    assert fetch.calls and all(kind != "yc" for kind, _ in fetch.calls)
+
+
+def test_collect_yc_adds_described_postings_and_defers_the_rest(db):
+    company = Company(name="HappyRobot", slug="happyrobot", ats="yc", ats_slug="happyrobot")
+    db.add(company)
+    db.commit()
+    fetch = boards({("yc", "happyrobot"): ats.parse_postings("yc", YC_BOARD)})
+    asked = []
+
+    def complete(ats_name, postings, known=frozenset()):
+        for p in postings:
+            if p.ats_job_id in known:
+                continue
+            asked.append(p.ats_job_id)
+            if p.ats_job_id == "89409" and p.description is None:
+                p.description = "HappyRobot ops role"  # l'autre page reste illisible
+
+    run = collector.collect_all(db, fetch=fetch, detect=lambda c, f: None, complete=complete, concurrency=2)
+    assert run.jobs_added == 1
+    job = db.scalar(select(Job).where(Job.company_id == company.id))
+    assert (job.title, job.summary, job.source, job.ats_job_id) == (
+        "Strategy & Operations", "HappyRobot ops role", "ATS yc", "89409")
+    # Passage suivant : l'offre connue n'est plus demandée, celle sans description est retentée
+    asked.clear()
+    collector.collect_all(db, fetch=fetch, detect=lambda c, f: None, complete=complete, concurrency=2)
+    stats = collector.collect_company(db, company, fetch, complete=complete)
+    assert "89409" not in asked and "90001" in asked and stats["deferred"] == 1
+
+
+def test_vanished_board_triggers_new_detection(db):
+    """Tableau d'offres disparu (404) : l'ATS est oublié et redétecté (ex. Mistral a quitté Lever)."""
+    company = Company(name="Mistral AI", slug="mistral-ai", ats="lever", ats_slug="mistral")
+    db.add(company)
+    db.commit()
+
+    def fetch(kind, slug):
+        if (kind, slug) == ("ashby", "mistral"):
+            return [posting("1", "Engineer", desc="Join Mistral AI")]
+        raise ats.BoardNotFound("introuvable")
+
+    first = collector.collect_company(db, company, fetch, detect=lambda c, f: ("ashby", "mistral"))
+    assert "redétecter" in first["error"] and company.ats is None and company.ats_probed_at is None
+    again = collector.collect_company(db, company, fetch, detect=lambda c, f: ("ashby", "mistral"))
+    assert again["detected"] == "ashby/mistral" and len(again["added"]) == 1
+    # Erreur passagère (pas un 404) : l'ATS est gardé
+    company.ats, company.ats_slug = "lever", "mistral"
+
+    def down(kind, slug):
+        raise ats.ATSError("ATS injoignable")
+
+    collector.collect_company(db, company, down)
+    assert (company.ats, company.ats_slug) == ("lever", "mistral")
+
+
+def test_detection_reads_usual_careers_pages():
+    """Lien vers l'ATS seulement sur /careers (pas sur l'accueil ni dans une URL connue)."""
+    serval = Company(name="Serval", slug="serval", website="https://serval.com")
+    pages = {"https://serval.com/careers": '<a href="https://jobs.ashbyhq.com/serval-hq">Open roles</a>'}
+    fetch = boards({("ashby", "serval-hq"): [posting("1", "Engineer", desc="Join Serval")]})
+    assert ats.detect_ats(serval, fetch, get_page=lambda url: pages.get(url, "")) == ("ashby", "serval-hq")
+
+
+# --- Personio, Workable, Gem ---------------------------------------------------------------------
+
+PERSONIO_XML = """<?xml version="1.0" encoding="UTF-8"?><workzag-jobs><position><id>2908898</id>
+<subcompany>Agile Robots SE</subcompany><office>Munich</office><additionalOffices><office>Berlin</office>
+</additionalOffices><department>Software</department><name>Robotics Software Engineer</name><jobDescriptions>
+<jobDescription><name>Your tasks</name><value><![CDATA[<ul><li>ROS 2 navigation</li></ul>]]></value></jobDescription>
+</jobDescriptions><employmentType>permanent</employmentType><seniority>experienced</seniority>
+<schedule>full-time</schedule><yearsOfExperience>3-5</yearsOfExperience><createdAt>2026-11-26T16:55:38+00:00</createdAt>
+</position></workzag-jobs>"""
+
+
+def test_personio_workable_gem_parsing():
+    import httpx
+
+    [p] = ats.parse_postings("personio", PERSONIO_XML, "agile-robots-se")
+    assert (p.ats_job_id, p.title, p.location, p.department, str(p.published_on)) == (
+        "2908898", "Robotics Software Engineer", "Munich | Berlin", "Software", "2026-11-26")
+    assert p.url == "https://agile-robots-se.jobs.personio.de/job/2908898"
+    assert "Your tasks" in p.description and "ROS 2" in p.description and "Years of experience: 3-5" in p.description
+    [w] = ats.parse_postings("workable", {"name": "Hugging Face", "jobs": [{
+        "title": "ML Engineer", "shortcode": "81B46579FE", "shortlink": "https://apply.workable.com/j/81B46579FE",
+        "city": "Paris", "country": "France", "telecommuting": True, "department": "Open Source",
+        "published_on": "2026-05-29", "description": "<p>Transformers</p>", "requirements": "<p>PyTorch</p>"}]})
+    assert (w.ats_job_id, w.location, w.work_mode, w.department) == ("81B46579FE", "Paris, France", "remote", "Open Source")
+    assert w.description == "Transformers\n\nPyTorch"
+    [g] = ats.parse_postings("gem", [{
+        "id": "am9i", "title": "Backend Engineer", "absolute_url": "https://jobs.gem.com/codesignal/am9i",
+        "content_plain": "Go, Postgres", "location": {"name": "United States - Remote"}, "location_type": "remote",
+        "departments": [{"name": "Engineering"}], "first_published_at": "2026-10-26T17:44:28.230Z"}])
+    assert (g.ats_job_id, g.work_mode, g.department, g.description) == ("am9i", "remote", "Engineering", "Go, Postgres")
+    # Lecture réelle simulée : le slug sert à construire les liens Personio
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=PERSONIO_XML)))
+    assert ats.fetch_postings("personio", "agile-robots-se", client=client)[0].url.startswith("https://agile-robots-se.")
+    # Détection depuis les liens des pages carrières
+    assert ats.ats_links('<a href="https://agile-robots-se.jobs.personio.de/job/1">x</a>') == [("personio", "agile-robots-se")]
+    assert ats.ats_links("https://apply.workable.com/huggingface/ https://apply.workable.com/j/81B4") == [
+        ("workable", "huggingface")]
+    assert ats.ats_links("https://jobs.gem.com/codesignal/am9i") == [("gem", "codesignal")]

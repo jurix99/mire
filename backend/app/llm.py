@@ -92,6 +92,8 @@ class LLM(Protocol):
 
     def draft_follow_up(self, instruction: str, contents: str, model_cls: type[BaseModel]) -> tuple[Any, dict]: ...
 
+    def extract_fundings(self, instruction: str, contents: str, model_cls: type[BaseModel]) -> tuple[Any, dict]: ...
+
     def chat(
         self,
         system: str,
@@ -323,6 +325,11 @@ class GeminiClient:
         """Relance d'une candidature sans réponse (followups.py) : un court e-mail."""
         return self.structured_usage(instruction, contents, model_cls, label="draft_follow_up", rounds=1,
                                      max_tokens=2_000, private=True)
+
+    def extract_fundings(self, instruction: str, contents: str, model_cls: type[BaseModel]):
+        """Levées de fonds relevées dans des articles de presse (funding_news.py) : modèles bon marché."""
+        return self.structured_usage(instruction, contents, model_cls, label="extract_fundings", rounds=1,
+                                     models=GEMINI_EVAL_MODELS, max_tokens=8_000)
 
     def analyze_profile(self, profile_json: str):
         from .analysis import ANALYZE_INSTRUCTION, ProfileAnalysis

@@ -73,6 +73,118 @@ export async function api(path, { method = "GET", body, form } = {}) {
   return data;
 }
 
+// --- Listes affichées tout de suite, mises à jour en fond ------------------------------------------------
+// Offres et entreprises : le serveur les classe pour l'utilisateur, ce qui prend quelques secondes. La dernière
+// liste reçue est gardée (en mémoire pendant la navigation, dans IndexedDB d'une visite à l'autre) : la page
+// s'affiche aussitôt avec elle, puis la liste à jour la remplace dès qu'elle arrive. Copies rangées par
+// utilisateur et par offre (Free / Pro) ; IndexedDB indisponible (navigation privée…) : rien n'est gardé.
+
+const LIST_DB = "mire-listes";
+const LIST_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+const listMemory = new Map();
+let listDb;
+let listOwner; // utilisateur et offre de cet onglet, connus après le premier /api/me : les pages suivantes ne l'attendent plus
+
+function openListDb() {
+  listDb ??= new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(LIST_DB, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("lists");
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return listDb;
+}
+
+async function listKey(path) {
+  if (!listOwner) {
+    const me = await loadMe();
+    listOwner = { user: `${me.user.id}:`, plan: me.billing?.plan ?? "" };
+  }
+  return { key: `${listOwner.user}${listOwner.plan}:${path}`, owner: listOwner.user };
+}
+
+async function readList(key) {
+  const db = await openListDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const req = db.transaction("lists").objectStore("lists").get(key);
+      req.onsuccess = () => resolve(req.result && Date.now() - req.result.at < LIST_MAX_AGE_MS ? req.result.data : null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/** Garde la liste (et oublie celles d'un autre utilisateur du même navigateur), sans bloquer l'affichage. */
+function rememberList({ key, owner }, data) {
+  listMemory.set(key, data);
+  if (key.includes("?")) return; // listes filtrées : en mémoire seulement (une par filtre remplirait IndexedDB)
+  setTimeout(async () => {
+    const db = await openListDb();
+    if (!db) return;
+    try {
+      const store = db.transaction("lists", "readwrite").objectStore("lists");
+      store.put({ at: Date.now(), data }, key);
+      store.getAllKeys().onsuccess = (e) => e.target.result.filter((k) => !String(k).startsWith(owner))
+        .forEach((k) => store.delete(k));
+    } catch { /* quota, navigation privée… : la copie n'est simplement pas gardée */ }
+  }, 0);
+  for (const k of listMemory.keys()) if (!k.startsWith(owner)) listMemory.delete(k);
+}
+
+/** Oublie toutes les listes gardées (déconnexion). */
+export function forgetLists() {
+  listMemory.clear();
+  listOwner = undefined;
+  listDb = undefined;
+  try { indexedDB.deleteDatabase(LIST_DB); } catch { /* rien à oublier */ }
+}
+
+/**
+ * Liste servie depuis la dernière copie, puis rafraîchie : onData(liste, { stale }) reçoit d'abord la copie
+ * (stale: true) s'il y en a une et que le serveur n'a pas encore répondu, puis la réponse du serveur
+ * (stale: false). Renvoie la réponse du serveur.
+ */
+const listRequests = new Map(); // listes en cours de chargement : une page rouverte ne les redemande pas
+
+export async function cachedList(path, onData) {
+  let answered = false;
+  let request = listRequests.get(path);
+  if (!request) {
+    request = api(path).finally(() => listRequests.delete(path));
+    listRequests.set(path, request);
+  }
+  const fresh = request.then((data) => ((answered = true), data));
+  fresh.catch(() => {}); // l'erreur est levée plus bas, après la copie
+  const where = await listKey(path).catch(() => null);
+  if (where) {
+    const copy = listMemory.get(where.key) ?? (await readList(where.key));
+    if (copy && !answered) await onData(copy, { stale: true });
+  }
+  const data = await fresh;
+  await onData(data, { stale: false });
+  if (where) rememberList(where, data);
+  return data;
+}
+
+/** Liste demandée au serveur (ex. après une action), gardée pour le prochain affichage. */
+export async function fetchList(path) {
+  const data = await api(path);
+  listKey(path).then((where) => rememberList(where, data)).catch(() => {});
+  return data;
+}
+
+// Déconnexion : les listes gardées dans ce navigateur sont oubliées
+document.addEventListener("click", (e) => {
+  if (e.target.closest?.('a[href="/auth/logout"]')) forgetLists();
+}, true);
+
 // --- Formats ----------------------------------------------------------------
 
 const fmtShort = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short" });
@@ -787,6 +899,8 @@ export const loadMe = () => (mePromise ??= api("/me"));
 export async function refreshCounts() {
   mePromise = undefined;
   const me = await loadMe();
+  // Passage en Pro (ou retour en Free) : les listes gardées pour l'ancienne offre ne servent plus
+  if (listOwner && listOwner.plan !== (me.billing?.plan ?? "")) listOwner = undefined;
   for (const [key, n] of Object.entries(me.counts)) {
     const el = $(`[data-count="${key}"]`);
     if (el) el.textContent = n;

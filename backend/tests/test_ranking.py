@@ -1,12 +1,20 @@
 """Classement (ranking.py) et retours réversibles sur les offres et les entreprises."""
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 
 from app import embeddings, ranking
-from app.models import Application, Company, CompanyFeedback, Job, JobSkill, UserProfile
+from app.models import (
+    Application,
+    Company,
+    CompanyFeedback,
+    Job,
+    JobAssessment,
+    JobSkill,
+    UserProfile,
+)
 
 PROFILE = {"years_experience": 4, "skills": [{"name": "Python"}, {"name": "Kubernetes"}],
            "preferences": {"roles": ["Backend"], "locations": ["Paris"], "work_modes": ["hybride", "remote"]}}
@@ -164,6 +172,65 @@ def test_company_reactions_rank_and_hide(db, alice, bob, market, as_user):
     assert db.scalars(select(CompanyFeedback)).all() == []
     assert client.put(f"/api/companies/{globex}/reaction", json={"value": "autre"}).status_code == 422
     assert client.put("/api/companies/999999/reaction", json={"value": "like"}).status_code == 404
+
+
+def rate(db, user, job, competences, missing, score=8.5):
+    """Note Gemini (barème par défaut : compétences sur 3 points)."""
+    db.add(JobAssessment(user_id=user.id, job_id=job.id, score=score, verdict="nouveau", model="gemini",
+                         criteria={"competences": round(competences * 3, 1), "stade": 2.0, "ownership": 2.0},
+                         profile_version=99, assessed_at=datetime.now(UTC), skills_have=["Python"],
+                         skills_missing=missing))
+    db.commit()
+
+
+def test_missing_key_skill_caps_the_score_whatever_the_company(db, alice, market, as_user):
+    """Bon stade, entreprise aimée, offre récente : rien de cela ne remonte un poste qu'on ne peut pas tenir."""
+    client = setup(as_user, alice)
+    yocto = add_job(db, market["acme"], "Embedded Linux Engineer (Yocto Specialist)", "backend", ["python"])
+    rate(db, alice, yocto, 0.8, ["Yocto", "Embedded Linux", "C++"])
+    rate(db, alice, market["backend"], 1.0, [])
+    client.put(f"/api/companies/{market['acme'].id}/reaction", json={"value": "like"})
+    jobs = by_id(client)
+    match = jobs[yocto.id]["match"]
+    assert match["score"] <= ranking.TITLE_GAP_CEILING < jobs[market["backend"].id]["match"]["score"]
+    assert match["warnings"][0] == "Exigence clé non couverte : Yocto, Embedded Linux"
+
+    # Exigence hors intitulé : plafond selon la note « compétences » de Gemini
+    ros = add_job(db, market["acme"], "Software Engineer", "backend", ["python"])
+    rate(db, alice, ros, 0.4, ["ROS 2"])
+    match = by_id(client)[ros.id]["match"]
+    assert match["score"] <= ranking.SKILL_FLOOR + ranking.SKILL_SPAN * 0.4
+    assert match["warnings"][0] == "Exigence non couverte : ROS 2"
+
+    # Son J'aime l'emporte : aucun plafond sur une offre aimée
+    client.post(f"/api/jobs/{yocto.id}/feedback", json={"sentiment": "like"})
+    assert by_id(client)[yocto.id]["match"]["score"] > ranking.TITLE_GAP_CEILING
+
+
+def test_off_target_job_is_capped_even_with_a_good_note(db, alice, market, as_user):
+    client = setup(as_user, alice)
+    rate(db, alice, market["front"], 1.0, [], score=9.5)
+    client.put(f"/api/companies/{market['globex'].id}/reaction", json={"value": "like"})
+    assert by_id(client)[market["front"].id]["match"]["score"] <= ranking.OFF_TARGET_CEILING
+
+
+def test_notes_from_an_older_rubric_are_redone():
+    from app.assessments import RUBRIC_SINCE, _before_rubric
+
+    old = RUBRIC_SINCE - timedelta(days=1)
+    assert _before_rubric(JobAssessment(model="gemini-3.5-flash-lite", assessed_at=old))
+    assert not _before_rubric(JobAssessment(model="regles", assessed_at=old))  # exclusion dure : toujours valable
+    assert not _before_rubric(JobAssessment(model="gemini", assessed_at=datetime.now(UTC)))
+
+
+def test_embedded_and_robotics_titles_are_not_backend():
+    from app.classify import FAMILY_RULES, _first, norm
+
+    for title in ("Robotics Software Engineer", "Embedded Linux Engineer (Yocto Specialist)",
+                  "Firmware Engineer", "Embedded Systems Engineer"):
+        assert _first(FAMILY_RULES, norm(title)) == "embarque_robotique", title
+    assert _first(FAMILY_RULES, norm("Research Engineer — Robot Learning")) == "ml_ia"
+    assert _first(FAMILY_RULES, norm("Senior Software Engineer")) == "backend"
 
 
 def test_profile_changes_apply_to_hidden_jobs_at_once(db, alice, market, as_user):

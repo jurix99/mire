@@ -77,21 +77,25 @@ def check_company_postings(company_id: int, db: DB) -> CheckOut:
 
 
 def import_postings(db: Session, company: Company, ids: list[str], fetch=ats.fetch_postings,
-                    source: str | None = None) -> ImportPostingsOut:
+                    source: str | None = None, complete=ats.complete_postings) -> ImportPostingsOut:
     postings = {p.ats_job_id: p for p in fetch(company.ats, company.ats_slug)}
     out = ImportPostingsOut(created=[], duplicates=[], missing=[])
     now = datetime.now(UTC)
+    new = []
     for ats_id in dict.fromkeys(ids):
         p = postings.get(ats_id)
         if p is None:
             out.missing.append(ats_id)
-            continue
-        if dup := services.find_duplicate(db, company.id, p.title, p.url):
+        elif dup := services.find_duplicate(db, company.id, p.title, p.url):
             out.duplicates.append(dup.id)
-            continue
+        else:
+            new.append(p)
+    complete(company.ats, new)  # descriptions données offre par offre (YC)
+    for p in new:
         job = Job(company_id=company.id, title=p.title[:200], url=(p.url or "")[:1000] or None,
-                  location=(p.location or "")[:200] or None, ats_job_id=ats_id, published_on=p.published_on,
+                  location=(p.location or "")[:200] or None, ats_job_id=p.ats_job_id, published_on=p.published_on,
                   verified_open_at=now, source=source or f"ATS {company.ats}")
+        ats.fill_from_posting(job, p)
         db.add(job)
         db.flush()
         out.created.append(job.id)

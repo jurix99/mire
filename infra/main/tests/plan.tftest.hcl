@@ -212,7 +212,7 @@ run "agent_planifie" {
   }
 
   assert {
-    condition     = toset(keys(azurerm_container_app_job.agent)) == toset(["decouverte", "recherche", "offres"])
+    condition     = toset(keys(azurerm_container_app_job.agent)) == toset(["decouverte", "recherche", "offres", "rattrapage"])
     error_message = "agent : un job par type de passage planifié"
   }
   assert {

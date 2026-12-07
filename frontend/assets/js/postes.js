@@ -1,7 +1,7 @@
 // Offres : la page principale. Les offres arrivent déjà classées pour l'utilisateur (ranking.py) ; ici, trois
 // vues (Pour vous, J'aime, Écartées), des filtres et les actions rapides (J'aime, Pas intéressé, Préparer).
 import {
-  $, $$, api, applicationButton, attempt, boot, confirmDelete, fmtAgo, html, isLocked, jobFacts, loadMe, lockedBlock,
+  $, $$, api, applicationButton, attempt, boot, cachedList, confirmDelete, fetchList, fmtAgo, html, isLocked, jobFacts, loadMe, lockedBlock,
   logo, matchBadge, openForm, openJobDialog, plain, proBar, reactToJob, reactionButtons, reasonList, refreshCounts,
   renderPaged, renderValue, shown, toast,
 } from "./app.js";
@@ -25,6 +25,14 @@ let options = { families: [], seniority: [] };
 let profile = null;
 let pollTimer;
 let starting = false; // panneau de démarrage affiché (profil vide) : pas redessiné à chaque rechargement
+let updating = false; // liste affichée depuis la copie de la dernière visite : la liste à jour arrive
+let touched = false; // l'utilisateur a agi sur la liste : son ordre ne change plus tout seul
+// Le serveur envoie les offres les plus pertinentes parmi celles qui passent les filtres (pas toutes) : FEED_PAGE
+// d'abord, puis autant à chaque « Voir plus »
+const FEED_PAGE = 50;
+const FEED_MAX = 500;
+let limit = FEED_PAGE;
+let total = 0; // offres ouvertes qui passent les filtres
 
 const jobDate = (j) => j.published_on ?? j.created_at.slice(0, 10);
 /** Écartée par l'utilisateur lui-même (et non par une exclusion automatique). */
@@ -65,30 +73,23 @@ function visibleJobs() {
   return state.view === "ecartees" ? list.sort((a, b) => ownDislike(b) - ownDislike(a)) : list;
 }
 
-/** Choix d'une liste déroulante : seulement les valeurs présentes dans la vue, avec leur nombre. */
+/** Choix d'une liste déroulante (avec leur nombre s'il est connu ; à 0, le choix n'est pas proposé). */
 function choices(select, all, entries, current) {
-  const shownEntries = entries.filter(([k, , n]) => n || k === current);
+  const shownEntries = entries.filter(([k, , n]) => n == null || n || k === current);
   $(select).innerHTML = html`<option value="">${all}</option>${shownEntries.map(([k, label, n]) => html`
     <option value="${k}" ${k === current ? "selected" : ""}>${label}${n != null ? ` (${n})` : ""}</option>`)}`.s;
   $(select).classList.toggle("is-set", !!current);
 }
 
 function drawFilters() {
-  const pool = jobs.filter((j) => !j.locked && inView[state.view](j));
-  const count = (field) => pool.reduce((acc, j) => (j[field] ? acc.set(j[field], (acc.get(j[field]) ?? 0) + 1) : acc), new Map());
-  const families = count("role_family");
-  choices("#f-metier", "Tous les métiers",
-    options.families.map((f) => [f.key, f.label, families.get(f.key) ?? 0]), state.metier);
-  const cities = [...count("city")].sort((a, b) => b[1] - a[1]).slice(0, 30);
-  if (state.lieu && !cities.some(([c]) => c === state.lieu)) cities.push([state.lieu, 0]);
-  choices("#f-lieu", "Tous les lieux", cities.map(([c, n]) => [c, c, n]), state.lieu);
-  const modes = count("work_mode");
-  choices("#f-mode", "Remote ou sur site",
-    [["remote", "Remote"], ["hybride", "Hybride"], ["sur_site", "Sur site"]].map(([k, l]) => [k, l, modes.get(k) ?? 0]),
-    state.mode);
-  const levels = count("seniority_level");
-  choices("#f-niveau", "Tous les niveaux",
-    options.seniority.map((s) => [s.key, s.label, levels.get(s.key) ?? 0]), state.niveau);
+  // Choix pris dans toutes les offres (liste fermée, lieux les plus fréquents), pas dans le lot affiché
+  choices("#f-metier", "Tous les métiers", options.families.map((f) => [f.key, f.label, null]), state.metier);
+  const cities = [...(options.locations ?? [])];
+  if (state.lieu && !cities.includes(state.lieu)) cities.push(state.lieu);
+  choices("#f-lieu", "Tous les lieux", cities.map((c) => [c, c, null]), state.lieu);
+  choices("#f-mode", "Remote ou sur site", [["remote", "Remote", null], ["hybride", "Hybride", null],
+    ["sur_site", "Sur site", null]], state.mode);
+  choices("#f-niveau", "Tous les niveaux", options.seniority.map((s) => [s.key, s.label, null]), state.niveau);
   choices("#f-date", "Toute date", [["7", "Moins de 7 jours"], ["30", "Moins de 30 jours"]], state.date);
   choices("#f-salaire", "Salaire indifférent", [["affiche", "Salaire affiché"], ["50", "50 k€ et plus"],
     ["60", "60 k€ et plus"], ["70", "70 k€ et plus"], ["80", "80 k€ et plus"]], state.salaire);
@@ -164,7 +165,13 @@ const EMPTY = {
 };
 
 function drawCount(list = visibleJobs()) {
-  $("#count").textContent = `${list.length} offre${list.length > 1 ? "s" : ""}`;
+  const among = state.view === "pour-vous" && total > list.length ? ` · les plus pertinentes parmi ${total}` : "";
+  $("#count").textContent = `${list.length} offre${list.length > 1 ? "s" : ""}${among}${updating ? " · mise à jour…" : ""}`;
+}
+
+/** « Voir plus » : la liste « Pour vous » est pleine, d'autres offres passent les filtres. */
+function drawMore(list) {
+  $("#more").hidden = !(state.view === "pour-vous" && list.length >= limit && total > list.length && limit < FEED_MAX);
 }
 
 /** keep : rafraîchissement sans revenir en haut de la liste. */
@@ -172,6 +179,7 @@ function draw({ keep = false } = {}) {
   drawFilters();
   const list = visibleJobs();
   drawCount(list);
+  drawMore(list);
   renderPaged($("#list"), list, card, { keep, page: 30, empty: html`<p class="empty card">${EMPTY[state.view]}</p>` });
 }
 
@@ -183,8 +191,49 @@ function applyOrder() {
 
 // --- Données ------------------------------------------------------------------------------------------
 
+/** Liste demandée au serveur : filtres et tri s'y appliquent (il renvoie les plus pertinentes, pas toutes). */
+function feedPath() {
+  const params = new URLSearchParams();
+  for (const k of FILTERS) {
+    const value = k === "q" ? state.q.trim() : state[k];
+    if (value) params.set(k, value);
+  }
+  if (state.sort === "date") params.set("tri", "date");
+  if (limit !== FEED_PAGE) params.set("limit", String(limit));
+  const query = params.toString();
+  return `/jobs/feed${query ? `?${query}` : ""}`;
+}
+
 async function loadJobs({ keepOrder = false } = {}) {
-  jobs = await api("/jobs?brief=true");
+  setJobs(await fetchList(feedPath()), { keepOrder });
+}
+
+let fetchToken = 0;
+/** Filtres, tri ou « Voir plus » changés : nouvelle liste du serveur (la plus récente demande l'emporte). */
+async function refetch({ keepOrder = false } = {}) {
+  const token = ++fetchToken;
+  updating = true;
+  drawCount();
+  try {
+    await cachedList(feedPath(), (feed, { stale }) => {
+      if (token !== fetchToken || !$("#list")) return;
+      updating = stale;
+      setJobs(feed, { keepOrder });
+      draw({ keep: keepOrder });
+    });
+  } catch (err) {
+    if (token === fetchToken) {
+      updating = false;
+      drawCount();
+      toast(err.message, true);
+    }
+  }
+}
+
+/** keepOrder : l'ordre affiché est gardé (nouvelles offres à la fin, bouton « Reclasser » si le haut a changé). */
+function setJobs(feed, { keepOrder = false } = {}) {
+  jobs = feed.jobs;
+  total = feed.total;
   if (!keepOrder || !order.length) return applyOrder();
   const known = new Set(order);
   order = [...order, ...jobs.filter((j) => !known.has(j.id)).map((j) => j.id)];
@@ -198,19 +247,52 @@ async function loadJobs({ keepOrder = false } = {}) {
 
 async function reload() {
   const first = !order.length;
-  const tasks = [loadJobs({ keepOrder: !first })];
+  const main = $("main");
+  let panels;
+  // Profil (panneaux de démarrage et de réglage) : la copie suffit pour afficher, la version à jour les redessine
+  const tasks = [new Promise((resolve, reject) => {
+    cachedList("/profile", (p, { stale }) => {
+      profile = p;
+      resolve();
+      if (!stale && panels && document.body.contains(main)) panels.then(() => { drawStartPanel(); drawSetup(); });
+    }).catch(reject);
+  })];
   if (first) {
-    tasks.push(api("/options").then((o) => (options = o)), api("/companies").then((c) => (companies = c)));
+    // Choix des filtres : la copie suffit pour afficher (la version à jour la remplace dès qu'elle arrive)
+    tasks.push(new Promise((resolve, reject) => {
+      cachedList("/options", (o) => { options = o; resolve(); }).catch(reject);
+    }));
+    $("#count").textContent = "Chargement des offres…";
   }
-  tasks.push(api("/profile").then((p) => (profile = p)));
-  await Promise.all(tasks);
-  $("#q").value = state.q;
-  $("#sort").value = state.sort;
-  draw({ keep: !first });
-  await drawStartPanel();
-  drawSetup();
-  drawAssessmentStatus();
-  drawProBanner().catch(() => {});
+  const ready = Promise.all(tasks);
+  let drawn = false;
+  // Offres : la copie de la dernière visite s'affiche tout de suite, la liste à jour la remplace en fond. Tant
+  // que l'utilisateur n'a ni défilé ni agi, elle prend sa place ; ensuite l'ordre affiché est gardé (« Reclasser »).
+  await cachedList(feedPath(), async (list, { stale }) => {
+    if (stale && !first) return; // rechargement : la liste affichée sert déjà de copie
+    await ready;
+    if (!document.body.contains(main)) return; // page quittée entre-temps
+    updating = stale;
+    setJobs(list, { keepOrder: !first || (drawn && (touched || window.scrollY > 300)) });
+    if (!drawn) {
+      $("#q").value = state.q;
+      $("#sort").value = state.sort;
+    }
+    draw({ keep: !first || drawn });
+    drawn = true;
+    // Panneaux autour de la liste : dès le premier affichage, sans attendre la liste à jour
+    panels ??= (async () => {
+      await drawStartPanel();
+      drawSetup();
+      drawAssessmentStatus();
+      drawProBanner().catch(() => {});
+    })();
+  });
+  if (first) {
+    // Entreprises (filtre « Entreprise », formulaire) : demandées après les offres, pour ne pas les ralentir
+    cachedList("/companies", (c) => { companies = c; drawFilters(); }).catch(() => {});
+  }
+  await panels;
 }
 
 /** Profil jamais rempli : CV puis trois questions, au-dessus de la liste (demarrage.js). */
@@ -331,19 +413,36 @@ async function editJob(job) {
 
 // --- Événements ---------------------------------------------------------------------------------------
 
-function changed() {
+/** fetch : filtre ou tri changé, nouvelle liste demandée au serveur (une vue, elle, est déjà dans la liste). */
+function changed({ fetch = true } = {}) {
   syncUrl();
   applyOrder(); // un changement de vue ou de filtre applique le classement à jour
   draw();
+  if (fetch) {
+    limit = FEED_PAGE;
+    refetch();
+  }
 }
 
 $("#views").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-view]");
   if (!btn) return;
   state.view = btn.dataset.view;
-  changed();
+  changed({ fetch: false });
 });
-$("#q").addEventListener("input", (e) => { state.q = e.target.value; syncUrl(); draw(); });
+let typing;
+$("#q").addEventListener("input", (e) => {
+  state.q = e.target.value;
+  syncUrl();
+  draw(); // tout de suite dans la liste affichée, puis la recherche dans toutes les offres
+  clearTimeout(typing);
+  typing = setTimeout(() => { limit = FEED_PAGE; refetch(); }, 300);
+});
+$("#more").addEventListener("click", () => {
+  clearTimeout(typing); // une recherche encore en attente repartirait de la première page
+  limit = Math.min(FEED_MAX, limit + FEED_PAGE);
+  refetch({ keepOrder: true });
+});
 $("#sort").addEventListener("change", (e) => { state.sort = e.target.value; changed(); });
 $$("#filters select[data-filter]").forEach((sel) => sel.addEventListener("change", () => {
   state[sel.dataset.filter] = sel.value;
@@ -374,6 +473,7 @@ $("#list").addEventListener("click", async (e) => {
   const cardEl = e.target.closest("[data-id]");
   if (!cardEl) return;
   const job = jobs.find((j) => j.id === Number(cardEl.dataset.id));
+  touched = true;
   if (e.target.closest("[data-edit]")) return editJob(job);
   const react = e.target.closest("[data-react]");
   if (react || e.target.closest("[data-restore]")) {

@@ -2,7 +2,7 @@
 
 Mire fonctionne en trois processus : **découverte** des entreprises (cet agent, chaque lundi), **collecte**
 quotidienne des offres (Mire, sans LLM) et **pertinence** par utilisateur (Mire). L'agent (Claude Code, lancé
-en local) trouve les entreprises françaises qui ont levé des fonds et l'identifiant de leur ATS, et les écrit
+en local) trouve les entreprises qui ont levé des fonds (France, Europe, monde) et l'identifiant de leur ATS, et les écrit
 dans Mire via une API protégée par jeton. Le processus est décrit dans [processus-recherche.md](processus-recherche.md) ; les consignes
 données à l'agent sont dans [`agent/prompt.md`](../agent/prompt.md).
 
@@ -19,6 +19,38 @@ python agent/run_agent.py rattrapage --months 6   # AGENT_TOTAL_BUDGET_USD plafo
 python agent/run_agent.py offres
 python agent/run_agent.py recherche   # entreprises inconnues, trouvées par leurs offres
 ```
+
+**Zones et tranches** : la découverte couvre trois zones, `france`, `europe` (hors France) et `monde` (hors
+Europe, en priorité les entreprises qui recrutent en Europe ou en télétravail). `decouverte` parcourt les deux
+dernières semaines pour chaque zone ; `rattrapage` parcourt les **24 derniers mois** par mois calendaire, du plus
+récent au plus ancien, les zones en alternance. Le lanceur crée lui-même chaque passage avec sa zone et sa période ;
+un passage terminé est mémorisé (`GET coverage`) et n'est jamais refait, un passage interrompu (plafond de
+dépense, erreur) est clos en échec et repris au rattrapage suivant. Le job planifié `rattrapage` (samedi) avance
+ainsi de quelques tranches par semaine, dans la limite de `AGENT_TOTAL_BUDGET_USD`.
+
+**Import YC (sans agent ni LLM)** : chaque semaine, le job quotidien met en file `import_yc` (`backend/app/yc.py`) :
+entreprises Y Combinator des promotions des 24 derniers mois, actives et qui recrutent, dans le monde entier
+(annuaire public republié par yc-oss). `YC_REGIONS` (ex. `Europe,Remote`) restreint aux régions voulues,
+`YC_IMPORT=false` désactive l'import. À la main : `python -m app.jobs yc`.
+
+**Boards des fonds (sans agent ni LLM)** : chaque semaine, `import_vc_boards` (`backend/app/vc_boards.py`) lit les
+job boards Getro des fonds (sources `vc_board` : General Catalyst, Accel, Insight, Khosla, Coatue, Thrive, Menlo,
+8VC par défaut ; l'agent peut en ajouter). Une page publique par entreprise du portefeuille donne son stade de
+levée, son type (privée / cotée) et ses offres actives : Mire garde les entreprises privées qui recrutent, de Seed
+à Série X, fondées il y a 12 ans au plus (`VC_FOUNDED_YEARS`), et lit le lien vers leur ATS sur une de leurs
+offres. Pages publiques seulement, robots.txt respecté, une page par seconde et par board. À la main :
+`python -m app.jobs vc-boards` ; `VC_BOARDS_IMPORT=false` désactive l'import.
+
+**Levées dans la presse (Gemini)** : chaque jour, `import_funding_news` (`backend/app/funding_news.py`) lit les
+flux RSS des sources `funding_radar` (TechCrunch Venture, Crunchbase News, Tech.eu, Sifted, SiliconANGLE, Tech
+Funding News, Maddyness, FrenchWeb par défaut), filtre les articles de levée par mots-clés, et Gemini (modèles bon
+marché) en extrait les levées en capital d'entreprises privées. Une entreprise inconnue est créée ; une levée plus
+récente que celle connue la remplace. Premier passage : `FUNDING_BACKFILL_PAGES` pages d'archives par flux (5).
+À la main : `python -m app.jobs levees [--pages N]` ; `FUNDING_NEWS=false` désactive la lecture.
+
+**Couverture** : `python -m app.jobs couverture` mesure, sur un jeu de contrôle d'entreprises qui ont levé et
+recrutent (`backend/app/coverage.py`, jamais ajoutées à la main), lesquelles la découverte a trouvées seule, avec
+un ATS lisible et des offres.
 
 **Passage « recherche »** : la découverte par les levées rate les entreprises dont la levée est ancienne ou
 discrète, mais qui recrutent aujourd'hui les profils des utilisateurs. Ce passage part des rôles et compétences
@@ -41,7 +73,8 @@ offres) ou leurs offres pertinentes sinon. Consignes : [`agent/prompt-recherche.
 et `agent/mire_api.py`. Aucune autre commande n'est autorisée.
 
 **Passage « offres »** (`-Kind offres`, chaque jeudi avec `install-task.ps1`) : beaucoup d'entreprises publient
-leurs offres ailleurs que sur un ATS que Mire lit seul (Ashby, Lever, Greenhouse, Recruitee, Teamtailor) :
+leurs offres ailleurs que sur un ATS que Mire lit seul (Ashby, Lever, Greenhouse, Recruitee, Teamtailor, Personio, Workable, Gem,
+YC) :
 Welcome to the Jungle, page Notion, page carrières du site, Workable… L'agent lit alors leur page d'offres
 publique, enregistre les offres tech ouvertes (`POST jobs`, `source` = la plateforme), ferme celles qui ont
 disparu et marque l'entreprise vérifiée. Il lit les pages comme un visiteur : jamais d'API privée ni de clé.
@@ -68,12 +101,13 @@ script ne démarre pas docker compose, et le jeton du `.env` local n'est jamais 
 
 | Méthode | Chemin | Rôle |
 |---|---|---|
-| GET | `context` | Sources actives, entreprises (ATS, vérification), offres déjà vues, profils anonymisés, derniers passages |
-| POST | `runs` `{kind: decouverte\|approfondi\|manuel\|offres\|recherche}` | Début d'un passage -> `run_id` |
+| GET | `context?zone=&offres=` | Sources actives, entreprises (ATS, pays, vérification), offres déjà vues, profils anonymisés, derniers passages ; `zone` (france, europe, monde) filtre les entreprises, `offres=false` omet les offres |
+| POST | `runs` `{kind: decouverte\|approfondi\|manuel\|offres\|recherche, zone?, period_start?, period_end?}` | Début d'un passage -> `run_id` (la zone et la période d'une tranche de découverte sont mémorisées) |
+| GET | `coverage` | Tranches de découverte (zone, période) terminées : le rattrapage ne les refait pas |
 | POST | `runs/{id}/finish` `{status, jobs_seen, companies_checked, summary, errors}` | Fin : Mire évalue les offres ajoutées pour chaque utilisateur et renvoie le résumé (top 5 par utilisateur) |
 | POST | `companies/bulk` `{companies: [...], run_id}` | Jusqu'à 100 entreprises en un appel (même règle que `companies`) |
 | POST | `companies` | Crée l'entreprise, ou complète les champs vides d'une existante (même nom ou même site) |
-| POST | `companies/{id}/check?run_id=` | Mire lit la liste des offres de l'ATS (Ashby, Lever, Greenhouse, Recruitee, Teamtailor) : ouvertes, fermées, nouvelles |
+| POST | `companies/{id}/check?run_id=` | Mire lit la liste des offres de l'ATS (Ashby, Lever, Greenhouse, Recruitee, Teamtailor, Personio, Workable, Gem, YC) : ouvertes, fermées, nouvelles |
 | POST | `companies/{id}/ats` `{ats, slug}` | Mire teste l'identifiant ; enregistré seulement s'il fonctionne et contient les offres de cette entreprise (une valeur cassée peut être remplacée) |
 | POST | `companies/{id}/checked` `{no_relevant_jobs}` | Vérifiée (sans offre pertinente : pas revérifiée au prochain passage) |
 | POST | `jobs` | Ajoute une offre (dédoublonnée : 409 avec `existing_id` ; non vérifiée ouverte et publiée il y a plus de 2 mois : 422) |

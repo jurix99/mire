@@ -39,7 +39,9 @@ il part des **offres qui correspondent aux profils** et remonte aux entreprises 
       `website`, `city`, `description` (1 phrase), `careers_url`, et si tu les trouves sans effort la dernière
       levée (`funding_stage`, `funding_amount_meur`, `funding_announced_on`, `investors`) et `headcount`.
    2. Si ses offres sont sur un ATS que Mire lit seul (lien `jobs.ashbyhq.com/<slug>`, `jobs.lever.co/<slug>`,
-      `boards.greenhouse.io/<slug>`, `<slug>.recruitee.com`, `<slug>.teamtailor.com`) : `POST companies/<id>/ats
+      `boards.greenhouse.io/<slug>`, `<slug>.recruitee.com`, `<slug>.teamtailor.com`, `<slug>.jobs.personio.de`,
+      `apply.workable.com/<slug>`, `jobs.gem.com/<slug>`,
+      `ycombinator.com/companies/<slug>/jobs` → ats `yc`) : `POST companies/<id>/ats
       '{"ats": "...", "slug": "..."}'`. Mire lira alors **toutes** ses offres lui-même : n'enregistre pas les
       offres une par une.
    3. Sinon (Welcome to the Jungle, Notion, page carrières…), enregistre les offres **tech ou produit**

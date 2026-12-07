@@ -8,15 +8,16 @@ Offre Free : job_out, company_out et application_out sont les SEULS endroits qui
 au Pro (selon entitlements.access_for). L'API, le chat et les analytics passent tous par eux.
 """
 
+import os
 import re
 import unicodedata
 from dataclasses import dataclass
 from dataclasses import field as dc_field
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session, defer, selectinload
 
 from . import entitlements, ranking
 from .entitlements import FULL_ACCESS, Access, lock
@@ -163,22 +164,27 @@ def company_mini(company: Company, access: Access) -> CompanyMini:
     return CompanyMini.model_validate(company)
 
 
-def _locked_job_out(job: Job, app: Application | None) -> JobOut:
-    """Offre floutée (Free) : rien de réel sauf l'id, les dates et le statut posé par l'utilisateur."""
+def _locked_job_out(job: Job, app: Application | None, brief: bool = False) -> JobOut:
+    """Offre floutée (Free) : rien de réel sauf l'id, les dates et le statut posé par l'utilisateur.
+    brief : sans description (listes)."""
     return JobOut(
         id=job.id, locked=True, title=lock(job.title), url=lock(job.url), location=None, category=None,
-        seniority=None, stack=None, source=None, summary=lock(job.summary or "x" * 600), salary=lock(job.salary),
+        seniority=None, stack=None, source=None, summary=None if brief else lock(job.summary or "x" * 600),
+        salary=lock(job.salary),
         published_on=job.published_on, created_at=job.created_at, score=None, company=_locked_company_mini(job.company),
         status=app.status if app else ProcessStatus.nouveau, application_id=app.id if app else None,
         display_status=app.status.value if app else "nouveau",
     )
 
 
-def job_out(job: Job, app: Application | None, ctx: AssessmentContext | None = None) -> JobOut:
+def job_out(job: Job, app: Application | None, ctx: AssessmentContext | None = None, brief: bool = False) -> JobOut:
+    """brief : sans la description (listes : plusieurs Mo en moins)."""
     access = ctx.access if ctx else FULL_ACCESS
     if access.job_is_locked(job):
-        return _locked_job_out(job, app)
+        return _locked_job_out(job, app, brief)
     out = JobOut.model_validate(job)
+    if brief:
+        out.summary = None
     if not access.full:
         out.company = company_mini(job.company, access)
         out.score = lock(out.score)  # ancienne note partagée : réservée au Pro
@@ -241,7 +247,13 @@ def ranked_companies(db: Session, user: User, companies: list[Company]) -> list[
     ranker = ranking.Ranker(db, user)
     wanted = {c.id for c in companies}
     jobs: dict[int, list[Job]] = {}
-    for job in db.scalars(select(Job).where(Job.company_id.in_(wanted or {-1})).options(selectinload(Job.company))):
+    # Sans la description des offres (le classement ne la lit pas) : des dizaines de Mo en moins
+    query = select(Job).options(defer(Job.summary), selectinload(Job.company))
+    if len(wanted) < 500:  # sinon toutes : plus rapide qu'un « IN » de milliers d'ids
+        query = query.where(Job.company_id.in_(wanted or {-1}))
+    for job in db.scalars(query):
+        if job.company_id not in wanted:
+            continue
         if not access.job_is_locked(job):
             jobs.setdefault(job.company_id, []).append(job)
     reactions = dict(db.execute(select(CompanyFeedback.company_id, CompanyFeedback.sentiment)
@@ -266,9 +278,9 @@ def jobs_count_by_company(db: Session, access: Access = FULL_ACCESS) -> dict[int
         rows = db.execute(select(Job.company_id, func.count(Job.id)).group_by(Job.company_id))
         return dict(rows.tuples().all())
     counts: dict[int, int] = {}
-    for job in db.scalars(select(Job)):
-        if not access.job_is_locked(job):
-            counts[job.company_id] = counts.get(job.company_id, 0) + 1
+    for job_id, company_id in db.execute(select(Job.id, Job.company_id)):
+        if job_id in access.visible_job_ids:
+            counts[company_id] = counts.get(company_id, 0) + 1
     return counts
 
 
@@ -344,10 +356,12 @@ def list_jobs(
     company_name: str | None = None,
     status: ProcessStatus | str | None = None,
     min_score: float | None = None,
+    brief: bool = False,
 ) -> list[JobOut]:
     """Postes avec le statut, la note et le classement DE L'UTILISATEUR, les plus pertinents d'abord.
 
     status : statut affiché (statut posé par l'utilisateur, ou verdict « nouveau » / « ecartee »).
+    brief : sans la description (listes).
     """
     query = select(Job).options(selectinload(Job.company)).order_by(Job.id)
     if company_id is not None:
@@ -356,7 +370,7 @@ def list_jobs(
         query = query.join(Company).where(Company.name.ilike(f"%{company_name.strip()}%"))
     apps = user_apps(db, user)
     ctx = assessment_context(db, user)
-    out = [job_out(job, apps.get(job.id), ctx) for job in db.scalars(query)]
+    out = [job_out(job, apps.get(job.id), ctx, brief) for job in db.scalars(query)]
     if company_id is not None or company_name:
         # Filtre sur l'entreprise : une offre verrouillée n'y figure pas (elle trahirait son entreprise)
         out = [j for j in out if not j.locked]
@@ -366,6 +380,119 @@ def list_jobs(
     if min_score is not None:
         out = [j for j in out if (s := visible_score(j)) is not None and s >= min_score]
     return by_relevance(out)
+
+
+# --- Offres proposées : recherche puis reclassement -------------------------------------------------------
+# Comme un RAG : on ne classe pas les milliers d'offres à chaque affichage. Recherche des plus proches du profil
+# (similarité des embeddings, déjà calculée pour toutes les offres ouvertes par le Ranker), plus celles que
+# Gemini a déjà notées et celles sur lesquelles l'utilisateur a réagi ; puis reclassement de ce seul lot
+# (ranking.Ranker.match) et envoi des FEED_SIZE meilleures. Filtres et recherche : en SQL, avant la recherche.
+
+FEED_SIZE = int(os.environ.get("FEED_SIZE", "50"))
+FEED_MAX = 500  # « Voir plus » : jusqu'à 500 offres proposées
+# Plus proches retenues avant reclassement : de quoi garder FEED_SIZE offres après exclusions et candidatures
+FEED_POOL_FACTOR = 2
+# Statuts qui sortent une offre de « Pour vous » (elle est dans les candidatures)
+PIPELINE = {s for s in ProcessStatus if s not in (ProcessStatus.nouveau, ProcessStatus.pas_interesse)}
+
+
+@dataclass
+class FeedFilters:
+    metier: str | None = None
+    lieu: str | None = None
+    mode: str | None = None
+    niveau: str | None = None
+    date: int | None = None  # publiées depuis moins de N jours
+    salaire: str | None = None  # "affiche" ou minimum en k€
+    entreprise: int | None = None
+    q: str | None = None
+
+    def conditions(self) -> list:
+        out = []
+        if self.metier:
+            out.append(Job.role_family == self.metier)
+        if self.lieu:
+            out.append(Job.location.ilike(f"%{self.lieu}%"))
+        if self.mode:
+            out.append(Job.work_mode == self.mode)
+        if self.niveau:
+            out.append(Job.seniority_level == self.niveau)
+        if self.date:
+            since = datetime.now(UTC) - timedelta(days=self.date)
+            out.append(or_(Job.published_on >= since.date(),
+                           and_(Job.published_on.is_(None), Job.created_at >= since)))
+        if self.salaire == "affiche":
+            out.append(or_(Job.salary_max_keur.is_not(None), Job.salary_min_keur.is_not(None),
+                           and_(Job.salary.is_not(None), Job.salary != "")))
+        elif self.salaire and self.salaire.isdigit():
+            out.append(func.coalesce(Job.salary_max_keur, Job.salary_min_keur) >= int(self.salaire))
+        if self.entreprise:
+            out.append(Job.company_id == self.entreprise)
+        if q := (self.q or "").strip():
+            like = f"%{q}%"
+            out.append(or_(*(col.ilike(like) for col in (Job.title, Job.stack, Job.category, Job.location,
+                                                          Job.role_type)),
+                           Job.company_id.in_(select(Company.id).where(Company.name.ilike(like)))))
+        return out
+
+
+def job_feed(db: Session, user: User, filters: FeedFilters | None = None, sort: str = "match",
+             limit: int | None = None) -> tuple[list[JobOut], int]:
+    """Offres proposées à l'utilisateur (vues « Pour vous », « J'aime », « Écartées ») et nombre d'offres ouvertes
+    qui passent les filtres. « Pour vous » : les `limit` meilleures ; « Écartées » : au plus autant."""
+    limit = max(1, min(limit or FEED_SIZE, FEED_MAX))
+    conditions = (filters or FeedFilters()).conditions()
+    ctx = assessment_context(db, user)
+    ranker = ctx.ranker
+    apps = user_apps(db, user)
+
+    # 1. Recherche, parmi les offres ouvertes qui passent les filtres
+    rows = db.execute(select(Job.id, Job.published_on, Job.created_at, Job.role_family)
+                      .where(Job.closed_at.is_(None), *conditions)).all()
+    by_date = sorted(rows, key=lambda r: entitlements._ref_date(r[1], r[2]), reverse=True)
+    newest = [r[0] for r in by_date]
+    pool_size = limit * FEED_POOL_FACTOR
+    similarity = ranker.sem_profile if ranker else {}
+    if sort == "date":
+        pool = newest[:pool_size]
+    else:
+        # Recherche hybride : les plus proches du profil (embeddings), et les plus proches parmi les offres de ses
+        # métiers visés (le critère qui pèse le plus au classement ; une offre bien ciblée mais décrite autrement
+        # que le profil serait sinon manquée). Sans embedding : les plus récentes.
+        def closest(ids: list[int]) -> list[int]:
+            return sorted(ids, key=lambda jid: -similarity.get(jid, -1.0))[:pool_size]
+
+        families = ranker.families if ranker else set()
+        pool = closest(newest) + closest([r[0] for r in by_date if r[3] in families])
+        # Offres toutes neuves, sans embedding encore : les plus récentes complètent le lot
+        pool += [jid for jid in newest if jid not in similarity][:max(5, limit // 5)]
+    # Déjà notées par Gemini (retenues : les mieux notées ; écartées : les plus récentes), retours, candidatures
+    scored = list(ctx.assessments.values())
+    kept = sorted((a for a in scored if a.verdict != "ecartee"),
+                  key=lambda a: -float(a.manual_score if a.manual_score is not None else a.score or 0))
+    dropped = sorted((a for a in scored if a.verdict == "ecartee"), key=lambda a: a.job_id, reverse=True)
+    own = set(ranker.reactions if ranker else ()) | set(apps) | set(ctx.feedback)
+    extra = {a.job_id for a in kept[:pool_size]} | {a.job_id for a in dropped[:pool_size]} | own
+    if conditions and extra:  # avec des filtres : seulement celles qui y répondent (fermées comprises : J'aime)
+        extra = set(db.scalars(select(Job.id).where(Job.id.in_(extra), *conditions)))
+    wanted = list(dict.fromkeys([*pool, *sorted(extra)]))
+
+    # 2. Reclassement du seul lot
+    jobs = db.scalars(select(Job).where(Job.id.in_(wanted or [-1])).options(selectinload(Job.company))).all()
+    out = [job_out(job, apps.get(job.id), ctx, brief=True) for job in jobs]
+    if conditions:  # une offre floutée n'apparaît que sans filtre (on ne peut rien filtrer de réel)
+        out = [j for j in out if not j.locked]
+    if sort == "date":
+        out.sort(key=lambda j: (j.published_on or j.created_at.date(), j.id), reverse=True)
+    else:
+        out = by_relevance(out)
+
+    # 3. Les vues : « Pour vous » limité, « Écartées » limité (les « Pas intéressé » de l'utilisateur d'abord)
+    proposed = [j for j in out if j.hidden_reason is None and j.status not in PIPELINE][:limit]
+    hidden = [j for j in out if j.hidden_reason is not None and j.closed_at is None]
+    hidden = sorted(hidden, key=lambda j: not (j.feedback == "dislike" or j.status == ProcessStatus.pas_interesse))
+    keep = {j.id for j in proposed} | {j.id for j in hidden[:limit]} | own
+    return [j for j in out if j.id in keep], len(rows)
 
 
 def get_job(db: Session, user: User, job_id: int) -> JobOut:

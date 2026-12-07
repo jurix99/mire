@@ -44,6 +44,7 @@ from .schemas import (
     MeOut,
     NavCounts,
     Option,
+    FeedOut,
     OptionsOut,
     StatusCount,
     StatusOut,
@@ -201,11 +202,20 @@ def refresh_company_logo(company_id: int, db: DB) -> Response:
 @router.get("/jobs")
 def list_jobs(db: DB, user: Me, company_id: int | None = None, brief: bool = False) -> list[JobOut]:
     """Offres classées par pertinence. brief : sans la description (listes : plusieurs Mo en moins)."""
-    jobs = services.list_jobs(db, user, company_id=company_id)
-    if brief:
-        for job in jobs:
-            job.summary = None
-    return jobs
+    return services.list_jobs(db, user, company_id=company_id, brief=brief)
+
+
+@router.get("/jobs/feed")
+def job_feed(db: DB, user: Me, metier: str | None = None, lieu: str | None = None, mode: str | None = None,
+             niveau: str | None = None, date: int | None = None, salaire: str | None = None,
+             entreprise: int | None = None, q: str | None = None, tri: str = "match",
+             limit: int | None = None) -> FeedOut:
+    """Offres proposées : les plus proches du profil parmi celles qui passent les filtres, reclassées (rapide :
+    quelques centaines d'offres classées, pas toutes). Voir services.job_feed."""
+    filters = services.FeedFilters(metier=metier, lieu=lieu, mode=mode, niveau=niveau, date=date, salaire=salaire,
+                                   entreprise=entreprise, q=q)
+    jobs, total = services.job_feed(db, user, filters, sort=tri, limit=limit)
+    return FeedOut(jobs=jobs, total=total, limit=max(1, min(limit or services.FEED_SIZE, services.FEED_MAX)))
 
 
 @router.get("/options")

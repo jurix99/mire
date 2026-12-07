@@ -33,6 +33,24 @@ def normalize_url(url: str | None) -> str | None:
     return urlunsplit(("https", host, path, urlencode(sorted(query)), ""))
 
 
+LEGAL_SUFFIX = re.compile(
+    r"[\s,]+(?:inc|ltd|limited|llc|l\.l\.c|corp|corporation|co|gmbh|ag|sas|sasu|s\.a\.s|sa|s\.a|bv|b\.v|nv|pbc|"
+    r"plc|oy|ab|srl|spa|sarl|pte|pty)\.?$", re.I)
+
+
+def company_name(name: str | None) -> str:
+    """Nom d'entreprise sans forme juridique : « Payhawk Ltd. » -> « Payhawk », « MegaRobo Co. Ltd. » -> « MegaRobo »."""
+    name = " ".join((name or "").split())
+    while (stripped := LEGAL_SUFFIX.sub("", name)) != name and stripped:
+        name = stripped
+    return name
+
+
+def company_key(name: str | None) -> str | None:
+    """Clé de rapprochement des entreprises : nom normalisé, sans forme juridique."""
+    return title_key(company_name(name))
+
+
 def title_key(title: str | None) -> str | None:
     """Titre normalisé : sans accents, ponctuation ni casse ; « Sr. » = « Senior », « H/F » retiré."""
     if not title:

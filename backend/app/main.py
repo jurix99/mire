@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy import select, text
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import assessments, collector, logs, tasks
 from .frontend import BodySizeLimit, mount_frontend
@@ -143,6 +144,8 @@ app.add_middleware(
 )
 # Taille maximale du corps des requêtes (comme client_max_body_size de nginx) : 413 au-delà
 app.add_middleware(BodySizeLimit)
+# Réponses JSON compressées : la liste des offres passe de ~15 Mo à quelques Mo
+app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)
 
 
 def _save_user(info: dict, invited: bool = False) -> int | None:

@@ -53,7 +53,7 @@ locals {
     SMTP_FROM = var.smtp_from
   }, var.smtp_reply_to != "" ? { SMTP_REPLY_TO = var.smtp_reply_to } : {}) : {}
   # Adresses (variables sensibles) : blocs env statiques, un for_each ne peut pas porter de valeur sensible
-  api_env = merge(local.common_env, local.digest_env, {
+  api_env = merge(local.common_env, local.digest_env, local.api_pool_env, {
     PUBLIC_URL           = local.public_url
     DEV_LOGIN_BYPASS     = "false"
     SEED_DEMO            = "false"
@@ -61,8 +61,16 @@ locals {
     STRIPE_PRICE_MONTHLY = var.stripe_price_monthly
     STRIPE_PRICE_PASS_3M = var.stripe_price_pass_3m
   })
-  # Job quotidien : PUBLIC_URL pour les liens des récapitulatifs
-  daily_env = merge(local.common_env, local.digest_env, { PUBLIC_URL = local.public_url })
+  # Connexions PostgreSQL (B1ms : 50, dont une partie réservée) : API max_replicas x 8 + (worker_max_executions
+  # + daily) x 3 doit rester sous ~35. Au-delà : serveur B2s (ou plus) avant d'augmenter les répliques.
+  api_pool_env = { DB_POOL_SIZE = "4", DB_MAX_OVERFLOW = "4" }
+  job_pool_env = { DB_POOL_SIZE = "2", DB_MAX_OVERFLOW = "1" }
+  worker_env   = merge(local.common_env, local.job_pool_env)
+  # Job quotidien : PUBLIC_URL pour les liens des récapitulatifs ; lecture des ATS en parallèle
+  daily_env = merge(local.common_env, local.digest_env, local.job_pool_env, {
+    PUBLIC_URL          = local.public_url
+    COLLECT_CONCURRENCY = tostring(var.collect_concurrency)
+  })
 
   # Variable d'environnement -> secret (référence Key Vault)
   api_secret_env = merge({
@@ -134,7 +142,7 @@ resource "azurerm_container_app" "api" {
 
   template {
     min_replicas = var.api_min_replicas # 0 : mise à zéro (quota gratuit) ; 1 : pas de démarrage à froid
-    max_replicas = 2
+    max_replicas = var.api_max_replicas
 
     http_scale_rule {
       name                = "http"
@@ -370,15 +378,16 @@ resource "azurerm_container_app_job" "worker" {
   replica_retry_limit          = 0    # les tâches en échec sont réessayées par la file elle-même
   tags                         = local.tags
 
-  # KEDA (scaler postgresql) : une exécution quand des tâches sont dues, deux au plus en parallèle
-  # (SELECT … FOR UPDATE SKIP LOCKED : jamais la même tâche deux fois)
+  # KEDA (scaler postgresql) : une exécution par tâche due, var.worker_max_executions au plus en parallèle
+  # (SELECT … FOR UPDATE SKIP LOCKED : jamais la même tâche deux fois). Les tâches sont par utilisateur
+  # (match_user, assess_user) : plus d'utilisateurs = plus d'exécutions en parallèle, pas un job plus long.
   event_trigger_config {
     parallelism              = 1
     replica_completion_count = 1
 
     scale {
       min_executions              = 0
-      max_executions              = 2
+      max_executions              = var.worker_max_executions
       polling_interval_in_seconds = 30
 
       rules {
@@ -425,7 +434,7 @@ resource "azurerm_container_app_job" "worker" {
       memory  = "2Gi"
 
       dynamic "env" {
-        for_each = local.common_env
+        for_each = local.worker_env
         content {
           name  = env.key
           value = env.value

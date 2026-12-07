@@ -70,6 +70,7 @@ CATEGORY_RULES = [(fid, phrases(words)) for fid, words in [
     ("product_manager", ["product", "produit"]),
     ("data", ["data", "analytics", "business intelligence"]),
     ("ml_ia", ["machine learning", "ai", "ia", "research", "recherche"]),
+    ("embarque_robotique", ["hardware", "robotics", "robotique", "embedded", "firmware", "electronics", "mechanical"]),
     ("platform_devops_sre", ["infrastructure", "devops", "sre", "platform", "security", "securite", "it"]),
     ("customer_success_account_management", ["customer success", "customer", "support", "service client", "account management"]),
     ("partenariats", ["partnerships", "partenariats", "alliances"]),

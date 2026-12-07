@@ -1,7 +1,7 @@
 // Entreprises : trouver celles qui valent la peine. Classées d'après leurs meilleures offres pour l'utilisateur et
 // ses retours (ranking.py). J'aime : leurs offres remontent. Pas intéressé : elles sortent, offres comprises.
 import {
-  $, ICONS, api, attempt, boot, confirmDelete, fmtDate, fmtMoney, html, isLocked, loadMe, lockedBlock, logo,
+  $, ICONS, api, attempt, boot, cachedList, confirmDelete, fmtDate, fmtMoney, html, isLocked, loadMe, lockedBlock, logo,
   matchBadge, openForm, openJobDialog, plain, proBar, reactToCompany, reactionButtons, reasonList, refreshCounts,
   renderPaged, renderValue, shown, toast,
 } from "./app.js";
@@ -14,10 +14,14 @@ const state = {
 };
 let companies = [];
 let order = [];
+let updating = false; // liste affichée depuis la copie de la dernière visite : la liste à jour arrive
+let touched = false; // l'utilisateur a agi sur la liste : son ordre ne change plus tout seul
+let logoVersion = 0; // après une modification : force le rechargement des logos
 
 const ATS_OPTIONS = [["ashby", "Ashby"], ["lever", "Lever"], ["greenhouse", "Greenhouse"], ["recruitee", "Recruitee"],
-  ["teamtailor", "Teamtailor"], ["yc", "YC (Work at a Startup)"], ["autre", "Autre"]];
-const AUTO_ATS = new Set(["ashby", "lever", "greenhouse", "recruitee"]);
+  ["teamtailor", "Teamtailor"], ["yc", "YC (Work at a Startup)"], ["personio", "Personio"],
+  ["workable", "Workable"], ["gem", "Gem"], ["autre", "Autre"]];
+const AUTO_ATS = new Set(["ashby", "lever", "greenhouse", "recruitee", "teamtailor", "yc", "personio", "workable", "gem"]);
 
 const FIELDS = [
   { name: "name", label: "Nom", required: true },
@@ -170,24 +174,38 @@ const EMPTY = {
 function draw({ keep = false } = {}) {
   drawFilters();
   const list = visible();
-  $("#count").textContent = `${list.length} entreprise${list.length > 1 ? "s" : ""}`;
+  $("#count").textContent = `${list.length} entreprise${list.length > 1 ? "s" : ""}${updating ? " · mise à jour…" : ""}`;
   renderPaged($("#list"), list, card, { page: 24, keep, empty: html`<p class="empty card">${EMPTY[state.view]}</p>` });
 }
 
 // --- Données ----------------------------------------------------------------------------------------------
 
-async function load() {
-  companies = await api("/companies");
-  const v = Date.now(); // force le rechargement des logos modifiés
-  companies.forEach((c) => (c._v = v));
-}
-
+/**
+ * La copie de la dernière visite s'affiche tout de suite, la liste à jour la remplace en fond : tant que
+ * l'utilisateur n'a ni défilé ni agi, dans son nouvel ordre ; ensuite, l'ordre affiché est gardé.
+ */
 async function reload(message) {
   const first = !order.length;
-  await load();
-  if (first || message) order = byMatch(companies).map((c) => c.id);
-  draw({ keep: !first });
-  drawProBanner().catch(() => {});
+  if (message) logoVersion = Date.now(); // logo peut-être modifié : rechargé (sinon, cache du navigateur)
+  if (first) $("#count").textContent = "Chargement des entreprises…";
+  const main = $("main");
+  let drawn = false;
+  await cachedList("/companies", (list, { stale }) => {
+    if (stale && !first) return; // rechargement : la liste affichée sert déjà de copie
+    if (!document.body.contains(main)) return; // page quittée entre-temps
+    updating = stale;
+    companies = list;
+    if (logoVersion) companies.forEach((c) => (c._v = logoVersion));
+    if ((first && !drawn) || message || (drawn && !touched && window.scrollY <= 300)) {
+      order = byMatch(companies).map((c) => c.id);
+    } else { // entreprises apparues depuis : à la fin
+      const known = new Set(order);
+      order = [...order, ...byMatch(companies.filter((c) => !known.has(c.id))).map((c) => c.id)];
+    }
+    draw({ keep: !first || drawn });
+    if (!drawn) drawProBanner().catch(() => {});
+    drawn = true;
+  });
   if (message) {
     refreshCounts();
     toast(message);
@@ -306,6 +324,7 @@ $("#f-all").addEventListener("change", (e) => { state.all = e.target.checked; ch
 $("#sort").addEventListener("change", (e) => { state.sort = e.target.value; changed(); });
 $("#add").addEventListener("click", () => editCompany(null));
 $("#list").addEventListener("click", async (e) => {
+  touched = true;
   const cardEl = e.target.closest("[data-id]");
   if (!cardEl) return;
   const company = companies.find((c) => c.id === Number(cardEl.dataset.id));

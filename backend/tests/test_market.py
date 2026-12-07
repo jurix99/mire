@@ -171,7 +171,7 @@ def test_timeline_month_by_month(db):
     today = date(2026, 11, 20)
     c = [company(db, f"C{i}") for i in range(30)]
     # Septembre : 20 entreprises, 5 exigent Python ; novembre : 25 entreprises, 15 exigent Python ; octobre : 2 offres
-    ago = lambda d: (today - d).days  # noqa: E731
+    ago = lambda d: (TODAY - d).days  # noqa: E731  (job() date par rapport au vrai jour : dates fixes)
     ts = "typescript_javascript"
     for i in range(20):
         job(db, c[i], "backend", ["python"] if i < 5 else [ts], days_ago=ago(date(2026, 9, 10)))

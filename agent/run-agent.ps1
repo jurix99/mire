@@ -1,9 +1,9 @@
-﻿# Lance l'agent de découverte de Mire (Claude Code en mode non interactif) : recenser les entreprises
-# françaises qui ont levé des fonds (les offres sont collectées par Mire, chaque jour).
+﻿# Lance l'agent de découverte de Mire (Claude Code en mode non interactif) : recenser les entreprises qui ont
+# levé des fonds, en France, en Europe et dans le monde (les offres sont collectées par Mire, chaque jour).
 #
 #   powershell -ExecutionPolicy Bypass -File agent\run-agent.ps1                       # 2 dernières semaines
-#   powershell -ExecutionPolicy Bypass -File agent\run-agent.ps1 -Kind rattrapage      # 6 mois, mois par mois
-#   powershell -ExecutionPolicy Bypass -File agent\run-agent.ps1 -Kind rattrapage -Months 12
+#   powershell -ExecutionPolicy Bypass -File agent\run-agent.ps1 -Kind rattrapage      # 24 mois, tranches non faites
+#   powershell -ExecutionPolicy Bypass -File agent\run-agent.ps1 -Kind rattrapage -Months 12 -Zones france
 #   powershell -ExecutionPolicy Bypass -File agent\run-agent.ps1 -Kind offres            # offres hors ATS lisible
 #   powershell -ExecutionPolicy Bypass -File agent\run-agent.ps1 -Kind recherche         # entreprises trouvées par leurs offres
 #
@@ -12,15 +12,16 @@
 # recherche : l'agent part des offres qui correspondent aux profils pour trouver des entreprises que Mire ne
 # connaît pas (consignes : agent/prompt-recherche.md).
 # Plafond de dépense par passage (facultatif) : $env:AGENT_MAX_BUDGET_USD = "5" (--max-budget-usd de claude).
-# rattrapage : une exécution de l'agent par tranche d'un mois, de la plus récente à la plus ancienne (chaque
-# tranche est un passage distinct : une interruption ne fait pas perdre les précédentes).
+# rattrapage : une exécution de l'agent par tranche (zone, mois calendaire), de la plus récente à la plus
+# ancienne ; Mire mémorise les tranches terminées : le passage suivant reprend où le précédent s'est arrêté.
 # L'agent n'a accès qu'à la recherche web, à la lecture de pages, à l'écriture de fichiers dans agent/tmp/
 # et au client de l'API de Mire (agent/mire_api.py) : aucune autre commande.
 # Journal : agent\logs\run-AAAAMMJJ-HHmm.log
 param(
     [ValidateSet("decouverte", "rattrapage", "offres", "recherche")]
     [string]$Kind = "decouverte",
-    [int]$Months = 6,
+    [int]$Months = 24,
+    [string]$Zones = "france,europe,monde",
     [string]$Model = ""
 )
 
@@ -67,7 +68,6 @@ if (-not (Test-Mire) -and -not $IsLocal) {
 }
 
 # 2. Passages de l'agent
-$basePrompt = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot "prompt.md")
 # Sous Windows, Claude Code exécute les commandes via son outil PowerShell (ou Bash) : même règle pour les deux.
 # La lecture de pages peut passer par un sous-agent (outil Agent), soumis aux mêmes règles.
 $api = "uv run --no-project python agent/mire_api.py:*"
@@ -94,17 +94,24 @@ function Invoke-Claude([string]$Prompt, [string]$Label) {
     return $LASTEXITCODE
 }
 
-function Invoke-Slice([datetime]$From, [datetime]$To, [string]$RunKind) {
-    $period = "du {0} au {1}" -f $From.ToString("d MMMM yyyy"), $To.ToString("d MMMM yyyy")
-    $prompt = $basePrompt + "`n`n## Cette exécution`nPériode à couvrir : $period (dates des annonces de levée).`n" +
-        "TYPE du passage : $RunKind. Date du jour : $(Get-Date -Format 'dddd d MMMM yyyy')."
-    return Invoke-Claude $prompt "$period ($RunKind)"
+# Découverte et rattrapage : par zone (France, Europe, monde) et par tranche, avec la mémoire des tranches déjà
+# faites (GET coverage) : même lanceur qu'en production (agent/run_agent.py)
+function Invoke-Discovery {
+    $runArgs = @("agent/run_agent.py", $Kind, "--months", $Months, "--zones", $Zones)
+    if ($Model) { $env:AGENT_MODEL = $Model }
+    Write-Log "Début : $Kind ($Zones)"
+    & uv run --no-project python @runArgs 2>&1 | ForEach-Object {
+        $line = "$_"
+        Add-Content -Path $Log -Value $line -Encoding utf8
+        $line
+    }
+    Write-Log ("Fin : {0} (code {1})" -f $Kind, $LASTEXITCODE)
+    return $LASTEXITCODE
 }
 
-$today = Get-Date
 $worst = 0
-if ($Kind -eq "decouverte") {
-    $worst = Invoke-Slice $today.AddDays(-14) $today "decouverte"
+if ($Kind -eq "decouverte" -or $Kind -eq "rattrapage") {
+    $worst = Invoke-Discovery
 } elseif ($Kind -eq "offres") {
     # Offres des entreprises dont Mire ne lit pas l'ATS (Welcome to the Jungle, Notion, page carrières…)
     $prompt = (Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot "prompt-offres.md")) +
@@ -115,10 +122,5 @@ if ($Kind -eq "decouverte") {
     $prompt = (Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot "prompt-recherche.md")) +
         "`n`n## Cette exécution`nDate du jour : $(Get-Date -Format 'dddd d MMMM yyyy')."
     $worst = Invoke-Claude $prompt "recherche partant des offres"
-} else {
-    for ($i = 0; $i -lt $Months; $i++) {
-        $code = Invoke-Slice $today.AddMonths(-($i + 1)) $today.AddMonths(-$i) "approfondi"
-        if ($code -ne 0) { $worst = $code }
-    }
 }
 exit $worst

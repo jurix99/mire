@@ -13,7 +13,7 @@ famille « langues » n'est comptée que si elle est EXIGÉE (synonymes = formul
 nom de la langue : une offre rédigée en anglais n'exige pas l'anglais).
 """
 
-TAXONOMY_VERSION = 1
+TAXONOMY_VERSION = 2  # 2 : famille « Embarqué / robotique / hardware », compétences ROS, Linux embarqué, firmware
 
 # --- Postes ---------------------------------------------------------------------------------------------
 
@@ -45,6 +45,13 @@ ROLE_FAMILIES: list[tuple[str, str, str, list[str]]] = [
     ("data", "Data", "tech",
      ["data engineer", "data analyst", "analytics engineer", "data scientist", "business intelligence", "bi engineer",
       "bi analyst", "ingenieur data", "data architect", "head of data", "analyste de donnees"]),
+    # Avant platform (« Embedded Systems Engineer ») et backend (« Robotics Software Engineer ») : un poste
+    # embarqué ou robotique n'est pas un poste backend
+    ("embarque_robotique", "Embarqué / robotique / hardware", "tech",
+     ["embedded", "embarque", "embarquee", "firmware", "robotics", "robotique", "roboticist", "yocto", "fpga",
+      "hardware engineer", "electronics engineer", "electrical engineer", "ingenieur electronique",
+      "mechanical engineer", "ingenieur mecanique", "mechatronics", "mecatronique", "controls engineer",
+      "control engineer", "whole-body control", "perception engineer", "bsp engineer"]),
     ("platform_devops_sre", "Platform / DevOps / SRE", "tech",
      ["devops", "sre", "site reliability", "platform engineer", "infrastructure engineer", "cloud engineer",
       "ingenieur infrastructure", "ingenieur systeme", "systems engineer", "security engineer", "devsecops",
@@ -113,6 +120,7 @@ SKILL_FAMILIES: list[tuple[str, str, str]] = [
     ("langages", "Langages", "tech"),
     ("cloud_infra", "Cloud et infra", "tech"),
     ("ia_llm", "IA et LLM", "tech"),
+    ("embarque_robotique", "Embarqué et robotique", "tech"),
     ("data", "Data", "tech"),
     ("front_mobile", "Front et mobile", "tech"),
     ("securite", "Sécurité", "tech"),
@@ -162,7 +170,7 @@ SKILLS: list[tuple[str, str, str, tuple[str, ...], list[str]]] = [
     ("redis", "Redis", "cloud_infra", (T,), ["redis"]),
     ("kafka", "Kafka / streaming", "cloud_infra", (T,), ["kafka", "event streaming", "pubsub", "pub/sub", "rabbitmq", "nats"]),
     ("networking", "Réseau", "cloud_infra", (T,), ["networking", "reseau", "tcp/ip", "vpn", "dns"]),
-    # ia_llm (11)
+    # ia_llm (10)
     ("llm", "LLM", "ia_llm", (T, P), ["llm", "llms", "large language model", "gpt", "openai", "anthropic", "gemini",
                                          "mistral", "generative ai", "genai", "ia generative"]),
     ("rag", "RAG", "ia_llm", (T,), ["rag", "retrieval augmented generation", "retrieval-augmented", "vector database",
@@ -181,7 +189,16 @@ SKILLS: list[tuple[str, str, str, tuple[str, ...], list[str]]] = [
     ("nlp", "NLP", "ia_llm", (T,), ["nlp", "natural language processing", "traitement du langage", "speech recognition"]),
     ("ml_classique", "Machine learning classique", "ia_llm", (T,), ["machine learning", "scikit-learn", "sklearn",
                                                                       "xgboost", "statistical modeling", "apprentissage automatique"]),
-    ("robotique", "Robotique", "ia_llm", (T,), ["robotics", "robotique", "ros", "ros2", "motion planning"]),
+    # embarque_robotique (4) : ROS et Yocto à part, sinon une exigence précise se perd dans « Robotique »
+    ("robotique", "Robotique", "embarque_robotique", (T,), ["robotics", "robotique", "motion planning", "slam",
+                                                             "kinematics", "cinematique"]),
+    ("ros", "ROS / ROS 2", "embarque_robotique", (T,), ["ros", "ros2", "ros 2", "moveit", "gazebo"]),
+    ("linux_embarque", "Linux embarqué / Yocto", "embarque_robotique", (T,),
+     ["embedded linux", "linux embarque", "yocto", "bitbake", "buildroot", "device tree", "board support package",
+      "linux kernel", "kernel drivers", "noyau linux"]),
+    ("firmware", "Firmware / microcontrôleurs", "embarque_robotique", (T,),
+     ["firmware", "microcontroller", "microcontrollers", "microcontroleur", "rtos", "freertos", "zephyr", "stm32",
+      "bare metal", "bare-metal"]),
     # data (10)
     ("sql", "SQL", "data", (T, P, M, O), ["sql"]),
     ("dbt", "dbt", "data", (T,), ["dbt"]),

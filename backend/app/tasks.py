@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -78,14 +78,26 @@ def enqueue(db: Session, kind: str, payload: dict | None = None, dedup_key: str 
 def requeue_stale(db: Session) -> int:
     """Remet en file les tâches running depuis plus de STALE_AFTER (ou les marque failed si épuisées)."""
     limit = now() - STALE_AFTER
-    failed = db.execute(
-        update(Task).where(Task.status == "running", Task.locked_at < limit, Task.attempts >= MAX_ATTEMPTS)
-        .values(status="failed", locked_at=None, error="Interrompue (plus de 30 min) après la dernière tentative")
-    ).rowcount
-    requeued = db.execute(
-        update(Task).where(Task.status == "running", Task.locked_at < limit)
-        .values(status="queued", locked_at=None, run_after=now(), error="Interrompue (plus de 30 min) : remise en file")
-    ).rowcount
+    stale = db.scalars(select(Task).where(Task.status == "running", Task.locked_at < limit).order_by(Task.id)).all()
+    # Une seule tâche en attente par dedup_key (contrainte d'unicité) : une tâche bloquée dont la clé est déjà en
+    # attente (jumelle en file, ou autre tâche bloquée remise en file juste avant) est abandonnée, la jumelle
+    # fera le travail. Remettre les deux en file violerait la contrainte et bloquerait toute la remise en file.
+    queued_keys = set(db.scalars(select(Task.dedup_key).where(Task.status == "queued", Task.dedup_key.is_not(None))))
+    requeued = failed = 0
+    for task in stale:
+        task.locked_at = None
+        if task.attempts >= MAX_ATTEMPTS:
+            task.status, task.error = "failed", "Interrompue (plus de 30 min) après la dernière tentative"
+            failed += 1
+        elif task.dedup_key and task.dedup_key in queued_keys:
+            task.status, task.error = "failed", "Interrompue (plus de 30 min) : déjà remise en file"
+            failed += 1
+        else:
+            task.status, task.run_after = "queued", now()
+            task.error = "Interrompue (plus de 30 min) : remise en file"
+            if task.dedup_key:
+                queued_keys.add(task.dedup_key)
+            requeued += 1
     db.commit()
     if requeued or failed:
         log.warning("Tâches bloquées : %s remises en file, %s abandonnées", requeued, failed)

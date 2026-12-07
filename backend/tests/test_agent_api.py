@@ -96,6 +96,25 @@ def test_old_job_still_listed_is_accepted(db, agent):
     assert r.status_code == 201, r.text
 
 
+def test_discovery_slices_are_remembered_and_context_filters_by_zone(db, agent):
+    body = {"kind": "approfondi", "zone": "europe", "period_start": "2026-10-01", "period_end": "2026-10-31"}
+    done = agent.post("/api/agent/runs", json=body).json()["run_id"]
+    failed = agent.post("/api/agent/runs", json={**body, "zone": "monde"}).json()["run_id"]
+    agent.post("/api/agent/companies/bulk", json={"run_id": done, "companies": [
+        {"name": "Hexa", "website": "https://hexa.de", "country": "DE"},
+        {"name": "Loop", "website": "https://loop.io", "country": "US"}]})
+    agent.post(f"/api/agent/runs/{done}/finish", json={"status": "termine", "companies_checked": 2})
+    agent.post(f"/api/agent/runs/{failed}/finish", json={"status": "echec"})
+    # Seule la tranche terminée compte comme faite
+    assert agent.get("/api/agent/coverage").json() == [
+        {"zone": "europe", "period_start": "2026-10-01", "period_end": "2026-10-31", "run_id": done, "companies": 2}]
+    assert agent.post("/api/agent/companies", json={"name": "X", "country": "fr"}).status_code == 422
+
+    europe = agent.get("/api/agent/context?zone=europe&offres=false").json()
+    assert [c["nom"] for c in europe["entreprises"]] == ["Hexa"] and europe["offres_connues"] == []
+    assert [c["nom"] for c in agent.get("/api/agent/context?zone=monde").json()["entreprises"]] == ["Loop"]
+
+
 def test_search_run_kind(agent):
     """Passage « recherche » (agent/prompt-recherche.md) : type de passage accepté par l'API."""
     run = agent.post("/api/agent/runs", json={"kind": "recherche"})
